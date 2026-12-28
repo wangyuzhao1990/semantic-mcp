@@ -1,0 +1,25 @@
+# Codex CLI MCP 配置示例（合并到 ~/.codex/config.toml）
+#
+# 说明：
+# - 默认 MCP profile 为 readonly，仅暴露 memory_search 与 memory_get；
+#   需要写入/维护类工具时再把 SEMANTIC_MEMORY_MCP_PROFILE 设为 readwrite。
+# - command 使用 python3；Windows 若只有 python 可改为 python 或安装路径。
+# - 数据目录默认 ~/.semantic-memory，可用 SEMANTIC_MEMORY_HOME 覆盖。
+
+[mcp_servers.semantic-memory]
+command = "python3"
+args = ["-m", "semantic_memory.mcp_server"]
+
+[mcp_servers.semantic-memory.env]
+# 服务端强制 scope 白名单（逗号分隔）。cwd 仅作项目提示，不作为授权依据。
+SEMANTIC_MEMORY_SCOPE = "default"
+SEMANTIC_MEMORY_ALLOWED_SCOPES = "default"
+# 项目维度是 scope 内的软过滤条件；"*" 表示不按项目过滤。
+SEMANTIC_MEMORY_PROJECT = "default"
+# 默认只读：暴露 memory_search 与 memory_get；写入请显式改为 readwrite。
+SEMANTIC_MEMORY_MCP_PROFILE = "readonly"
+# 可选：本地 hash 向量（默认，零依赖）或 OpenAI 兼容 embedding 服务。
+SEMANTIC_MEMORY_EMBEDDING_PROVIDER = "hash"
+# SEMANTIC_MEMORY_EMBEDDING_BASE_URL = "http://127.0.0.1:8000"
+# SEMANTIC_MEMORY_EMBEDDING_MODEL = "BAAI/bge-m3"
+# SEMANTIC_MEMORY_EMBEDDING_DIM = "256"

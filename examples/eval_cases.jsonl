@@ -1,0 +1,45 @@
+{"id": "vllm-root-01", "query": "请分析最近 vLLM 升级后 TTFT 增长 40% 的原因，并修复相关问题", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-root-02", "query": "vLLM 从 v0.8.5 升级到 v0.9.0 后 TTFT 变慢是什么原因", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-root-03", "query": "为什么升级 vLLM 后首字延迟 P95 从 320ms 涨到 450ms", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "历史性能测试基线：TTFT P95 320ms 与测试方法"], "expect_no_answer": false}
+{"id": "vllm-root-04", "query": "chat template 把 request_id 放在 system prompt 前面会有什么影响", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-root-05", "query": "vLLM 升级后 prefix cache 命中率下降怎么修复", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-prefix-01", "query": "vLLM Prefix Caching 机制和命中率排查清单", "expected_titles": ["vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-prefix-02", "query": "Automatic Prefix Caching 如何判断公共前缀命中", "expected_titles": ["vLLM Prefix Caching 机制与命中率排查清单", "vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀"], "expect_no_answer": false}
+{"id": "vllm-prefix-03", "query": "请求模板里的动态字段导致前缀缓存失效", "expected_titles": ["vLLM Prefix Caching 机制与命中率排查清单", "vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀"], "expect_no_answer": false}
+{"id": "vllm-prefix-04", "query": "多租户混用同一模型 prefix caching 命中率低怎么排查", "expected_titles": ["vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-kv-01", "query": "KV Cache PagedAttention 显存不足怎么排查", "expected_titles": ["KV Cache 与 PagedAttention 原理及显存排查"], "expect_no_answer": false}
+{"id": "vllm-kv-02", "query": "vLLM kv_cache_usage 很高 preemption 次数多", "expected_titles": ["KV Cache 与 PagedAttention 原理及显存排查"], "expect_no_answer": false}
+{"id": "vllm-kv-03", "query": "KV Cache block 16 tokens 的显存碎片问题", "expected_titles": ["KV Cache 与 PagedAttention 原理及显存排查"], "expect_no_answer": false}
+{"id": "vllm-kv-04", "query": "CUDA OOM 推理时 KV Cache 显存占用过高", "expected_titles": ["KV Cache 与 PagedAttention 原理及显存排查"], "expect_no_answer": false}
+{"id": "vllm-sched-01", "query": "vLLM 请求调度 Continuous Batching 怎么调优", "expected_titles": ["vLLM 请求调度与 Continuous Batching 调优经验"], "expect_no_answer": false}
+{"id": "vllm-sched-02", "query": "升级 v0.9.0 后 max_num_batched_tokens 默认值变化", "expected_titles": ["vLLM 请求调度与 Continuous Batching 调优经验"], "expect_no_answer": false}
+{"id": "vllm-sched-03", "query": "TTFT 上升但 prefix cache 命中率正常，检查调度等待队列", "expected_titles": ["vLLM 请求调度与 Continuous Batching 调优经验", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-sched-04", "query": "chunked_prefill 和 max_num_seqs 参数如何设置", "expected_titles": ["vLLM 请求调度与 Continuous Batching 调优经验"], "expect_no_answer": false}
+{"id": "vllm-baseline-01", "query": "历史 TTFT 压测基线 320ms 是怎么测的", "expected_titles": ["历史性能测试基线：TTFT P95 320ms 与测试方法"], "expect_no_answer": false}
+{"id": "vllm-baseline-02", "query": "bench/ttft_bench.py 压测脚本的配置和随机种子", "expected_titles": ["历史性能测试基线：TTFT P95 320ms 与测试方法"], "expect_no_answer": false}
+{"id": "vllm-baseline-03", "query": "TTFT P95 320ms TPOT 28ms 的基线数据", "expected_titles": ["历史性能测试基线：TTFT P95 320ms 与测试方法"], "expect_no_answer": false}
+{"id": "vllm-baseline-04", "query": "压测前是否需要预热 prefix cache", "expected_titles": ["历史性能测试基线：TTFT P95 320ms 与测试方法", "vLLM Prefix Caching 机制与命中率排查清单"], "expect_no_answer": false}
+{"id": "vllm-gpu-01", "query": "NCCL GPU 通信超时 NCCL-504 怎么排查", "expected_titles": ["NCCL GPU 通信超时排查经验（NCCL-504）"], "expect_no_answer": false}
+{"id": "vllm-gpu-02", "query": "多卡张量并行 NCCL watchdog timeout", "expected_titles": ["NCCL GPU 通信超时排查经验（NCCL-504）"], "expect_no_answer": false}
+{"id": "vllm-gpu-03", "query": "nvidia-smi topo -m NVLink PCIe 拓扑排查", "expected_titles": ["NCCL GPU 通信超时排查经验（NCCL-504）"], "expect_no_answer": false}
+{"id": "vllm-gpu-04", "query": "NCCL_DEBUG=INFO 看最后一个 collective 超时", "expected_titles": ["NCCL GPU 通信超时排查经验（NCCL-504）"], "expect_no_answer": false}
+{"id": "frontend-01", "query": "React 前端缓存和 Vite 构建优化", "expected_titles": ["React 前端缓存与构建优化记录"], "expect_no_answer": false}
+{"id": "frontend-02", "query": "React Query staleTime 30s 配置", "expected_titles": ["React 前端缓存与构建优化记录"], "expect_no_answer": false}
+{"id": "frontend-03", "query": "前端静态资源 CDN 长缓存 chunk 404", "expected_titles": ["React 前端缓存与构建优化记录"], "expect_no_answer": false}
+{"id": "frontend-04", "query": "React DevTools Profiler 页面卡顿重复渲染", "expected_titles": ["React 前端缓存与构建优化记录"], "expect_no_answer": false}
+{"id": "database-01", "query": "PostgreSQL 记忆表设计和 pgvector HNSW 索引", "expected_titles": ["PostgreSQL 记忆表设计与 pgvector 索引"], "expect_no_answer": false}
+{"id": "database-02", "query": "memory_item 表 valid_from valid_to 版本设计", "expected_titles": ["PostgreSQL 记忆表设计与 pgvector 索引"], "expect_no_answer": false}
+{"id": "database-03", "query": "pgvector m=16 ef_construction=64 参数", "expected_titles": ["PostgreSQL 记忆表设计与 pgvector 索引"], "expect_no_answer": false}
+{"id": "database-04", "query": "SQLite 本地原型和生产 PostgreSQL 字段差异", "expected_titles": ["PostgreSQL 记忆表设计与 pgvector 索引"], "expect_no_answer": false}
+{"id": "cross-01", "query": "vLLM 升级后 TTFT 增长同时 KV Cache 显存没有变化", "expected_titles": ["vLLM 升级后 TTFT 增长 40% 根因：请求模板破坏公共前缀", "vLLM Prefix Caching 机制与命中率排查清单", "KV Cache 与 PagedAttention 原理及显存排查"], "expect_no_answer": false}
+{"id": "cross-02", "query": "vLLM 推理性能优化：前缀缓存、调度与压测基线", "expected_titles": ["vLLM Prefix Caching 机制与命中率排查清单", "vLLM 请求调度与 Continuous Batching 调优经验", "历史性能测试基线：TTFT P95 320ms 与测试方法"], "expect_no_answer": false}
+{"id": "cross-03", "query": "PostgreSQL 记忆表 tombstone 删除和异步清理设计", "expected_titles": ["PostgreSQL 记忆表设计与 pgvector 索引"], "expect_no_answer": false}
+{"id": "neg-01", "query": "今天北京天气怎么样", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-02", "query": "红烧肉的做法和食材", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-03", "query": "Kubernetes Ingress TLS 证书自动续期", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-04", "query": "Rust 生命周期标注和借用检查器", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-05", "query": "如何给猫剪指甲", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-06", "query": "世界杯决赛比分是多少", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-07", "query": "股票 K 线技术分析入门", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-08", "query": "英语单词记忆方法", "expected_titles": [], "expect_no_answer": true}
+{"id": "neg-09", "query": "Excel 数据透视表教程", "expected_titles": [], "expect_no_answer": true}
