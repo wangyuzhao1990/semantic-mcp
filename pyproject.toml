@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semantic-memory"
+version = "0.1.0"
+description = "面向 Codex CLI 的语义记忆分区 MCP 服务与 Hooks（零运行时第三方依赖）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "sementic-mcp contributors" }]
+keywords = ["codex", "mcp", "memory", "semantic-partition", "hooks"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: OS Independent",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+semantic-memory-mcp = "semantic_memory.mcp_server:main"
+semantic-memory-hook = "semantic_memory.hook:hook_cli_entry"
+
+[tool.setuptools.packages.find]
+include = ["semantic_memory*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
