@@ -797,6 +797,23 @@ class MemoryStore:
                         result[row["id"]] = vec
         return result
 
+    def get_rowids(self, record_ids: Iterable[str]) -> dict[str, int]:
+        """返回记录插入顺序（SQLite 隐式 rowid），用于确定性 tiebreak。"""
+        ids = list(dict.fromkeys(record_ids))
+        if not ids:
+            return {}
+        result: dict[str, int] = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT id, rowid AS seq FROM memories WHERE id IN ({marks})", chunk
+                ).fetchall()
+                for row in rows:
+                    result[row["id"]] = int(row["seq"])
+        return result
+
     def get_versions(self, record_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(

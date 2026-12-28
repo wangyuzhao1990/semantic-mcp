@@ -164,3 +164,44 @@ def test_memory_partition_dispatch_actions(manager: MemoryManager):
     assert res["rebuilt"] is True
     res = manager.memory_partition("delete", partition_id="dispatch_p")
     assert res["deleted"] is True
+
+
+def test_recluster_is_stable_across_managers_and_insertion_orders(tmp_path):
+    """回归：多次新建 manager、不同插入顺序重放时，相同数据 + seed 的聚类成员完全一致且同主题同簇。"""
+    from semantic_memory.config import Config
+
+    topics = [
+        ("KV Cache 显存 前缀缓存", "KV Cache 与 Prefix Caching 共享前缀，命中率下降。"),
+        ("KV Cache 驱逐 策略", "KV Cache block 驱逐导致 TTFT 增长。"),
+        ("PostgreSQL 表结构 索引", "PostgreSQL 数据库表结构与 pgvector 索引设计。"),
+        ("React 前端 组件 缓存", "React 前端构建缓存与浏览器缓存策略。"),
+    ]
+    baseline = None
+    for i, order in enumerate([topics, list(reversed(topics)), topics]):
+        mgr = MemoryManager(Config(home=tmp_path / f"replay-{i}", scope="test-scope", project="test-project", mcp_profile="readwrite"))
+        try:
+            stored = {}
+            for title, content in order:
+                rec = mgr.store_memory(title=title, content=content, validation="verified")
+                stored[title] = rec["id"]
+            preview = mgr.recluster(k=2, apply=False, seed=0)
+            groups = sorted(
+                sorted(title for title, rid in stored.items() if rid in set(cluster["record_ids"]))
+                for cluster in preview["clusters"]
+            )
+            if baseline is None:
+                baseline = groups
+            else:
+                assert groups == baseline
+            kv_titles = {"KV Cache 显存 前缀缓存", "KV Cache 驱逐 策略"}
+            kv_cluster = next(c for c in preview["clusters"] if stored["KV Cache 显存 前缀缓存"] in c["record_ids"])
+            assert {stored[t] for t in kv_titles} <= set(kv_cluster["record_ids"])
+
+            applied = mgr.recluster(k=2, apply=True, seed=0)
+            preview_label = {rid: c["index"] for c in preview["clusters"] for rid in c["record_ids"]}
+            after = {rid: mgr.store.get_record(rid)["primary_partition"] for rid in stored.values()}
+            for rid, idx in preview_label.items():
+                assert after[rid] == f"auto_cluster_{idx + 1}"
+            assert applied["partition_ids"] == ["auto_cluster_1", "auto_cluster_2"]
+        finally:
+            mgr.close()
