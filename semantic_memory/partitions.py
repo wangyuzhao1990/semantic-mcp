@@ -634,8 +634,9 @@ def kmeans(
 ) -> dict[str, Any]:
     """纯 Python 确定性 K-Means（余弦距离，K-Means++ 初始化）。
 
-    输入向量按调用方给定顺序（通常按 record id 排序）；相同输入、相同 seed 必然得到
-    相同标签与中心。返回 labels / centroids / inertia / iterations。
+    输入向量按调用方给定顺序（应使用 content_hash/created_at/rowid 等稳定键排序，
+    不能依赖随机记录 id）；相同输入、相同 seed 必然得到相同标签与中心。返回
+    labels / centroids / inertia / iterations。
     """
     n = len(vectors)
     if n == 0:

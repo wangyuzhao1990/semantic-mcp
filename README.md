@@ -109,7 +109,7 @@ flowchart LR
 │   ├── codex-config.toml          # MCP 配置示例
 │   ├── hooks.json                 # 8 事件配置示例（命令 + 超时）
 │   └── eval_cases.jsonl           # 45 条评测集（36 可答 + 9 负例）
-├── tests/                         # 11 个测试模块 + conftest.py（91 项）
+├── tests/                         # 11 个测试模块 + conftest.py（93 项）
 ├── pyproject.toml
 ├── README.md
 └── .gitignore
@@ -282,16 +282,16 @@ D3 avg_tokens=778.0   Recall=1.000  nDCG=0.978  vs_A=35.6% vs_C=0.0%  （D1+D2�
 python -m pytest -q
 ```
 
-最近一次运行：**91 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
+最近一次运行：**93 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
 
 | 模块 | 覆盖 |
 | --- | --- |
 | `test_embedding.py`（8） | Hash 嵌入确定性/维度/归一化、OpenAI 兼容回退 |
 | `test_security.py`（12） | 校验、各类脱敏规则、来源清洗、scope 白名单 |
 | `test_routing.py`（12） | 特征提取、分区打分、阈值、SOAR 溢出、全库回退 |
-| `test_partitions.py`（6） | 21 模板、分区 CRUD、确定性 K-Means、recluster |
+| `test_partitions.py`（7） | 21 模板、分区 CRUD、确定性 K-Means、recluster（跨 manager/插入顺序重放一致） |
 | `test_scope.py`（4） | scope 隔离、越权拒绝、缓存/审计过滤 |
-| `test_lifecycle.py`（10） | 写入/幂等/去重/并发/更新/取代/合并/墓碑删除/续删 |
+| `test_lifecycle.py`（11） | 写入/幂等/去重/并发/更新/取代/合并（创建顺序确定性）/墓碑删除/续删 |
 | `test_ranking_pack.py`（7） | 重排权重、注入门槛、预算打包、seen 令牌去重 |
 | `test_evaluation.py`（7） | 指标、分位数、A/B/C/D1/D2/D3 |
 | `test_mcp.py`（6） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知 |

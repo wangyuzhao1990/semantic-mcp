@@ -2,7 +2,7 @@
 
 - 文档版本：1.0（2026-12-28）
 - 对应代码版本：`semantic-memory 0.1.0`
-- 状态：阶段 1–2 已实现并有自动化测试（91 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
+- 状态：阶段 1–2 已实现并有自动化测试（93 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
 - 范围：Codex CLI 的本地语义记忆服务（MCP stdio 工具 + 8 个生命周期 Hooks），以及未来与 vLLM 协同的边界与实验设计。Codex CLI 本身不做修改（源方案中的 3.3 Rust 源码方案仅列为路线）。
 
 ---
@@ -300,7 +300,7 @@ MCP 服务在本实现中是**直接访问本地 SQLite 的薄适配层**（单�
 
 `memory_partition(action="recluster")`（或 `action="rebuild", recluster=true`）调用 `MemoryManager.recluster`：
 
-- 输入：当前 `(scope, project)` 下所有 `active` 记录的向量（无向量的记录跳过；少于 2 条直接返回空报告）。
+- 输入：当前 `(scope, project)` 下所有 `active` 记录的向量（无向量的记录跳过；少于 2 条直接返回空报告）。输入按 `(content_hash, created_at, rowid, id)` 稳定排序，不依赖随机记录 ID，相同数据与 `seed` 的聚类结果可复现。
 - 算法：确定性纯 Python **余弦 K-Means++**（`partitions.kmeans`）；默认 `k = suggest_cluster_count(n) = max(2, min(n, ceil(sqrt(n/2))))`，可由 `k` 指定；`max_iter=25`，固定 `seed`（默认 0）；空簇从最远点借点；`inertia = Σ(1 - cos(x, c))`。
 - 产物：一个系统父分区 `auto_clusters`（`routable=0, is_system=1`）与 `k` 个叶子 `auto_cluster_1..auto_cluster_k`（`routable=1, is_system=1`）；先删除旧的 automatic 子分区；把每条记录的主分区改为其簇叶子，保留原 `spill` 记录无意义时重算；重建中心与 `spill`；审计 `partition_recluster`。
 - `apply=False` 仅返回预览（各簇成员数与惯性），不写入；`dry_run` 语义由调用方区分。
@@ -454,7 +454,7 @@ CREATE TABLE memories (
 | 原地更新 | `memory_update`（`supersede=false`） | 校验 `expected_version`→脱敏→保存旧版本快照到 `memory_versions`→更新字段（内容变则刷新自动摘要并重嵌入）→重新归属分区（显式分区优先，否则保留原主分区并重算 spill）→version+1→审计 | `update` |
 | 取代更新 | `memory_update(supersede=true)` | 校验 `expected_version`→创建新 ID 记录→旧记录 `status=superseded` 且 `metadata.superseded_by=新ID`→新记录 `metadata.supersedes=旧ID`→`record_links(supersedes)`→审计 | `update_supersede` |
 | 失效/归档 | `memory_update(status="invalidated"/"archived")` 或 `memory_invalidate`/`memory_archive` 辅助 | 更新状态，不再参与检索/注入 | `invalidate` / `archive` |
-| 合并 | `memory_consolidate` | 并查集按内容哈希（`by_hash`）与向量余弦 ≥ 阈值（默认 0.94）分组；每组选规范记录（验证级别高→置信度高→来源多→ID 小）；合并标签/实体/文件/错误码/版本范围、取最大置信度、追加全部来源；重复记录 `status=superseded` + `metadata.consolidated_into` + `record_links(consolidates)`；重建中心；`dry_run` 仅报告 | `consolidate` |
+| 合并 | `memory_consolidate` | 并查集按内容哈希（`by_hash`）与向量余弦 ≥ 阈值（默认 0.94）分组；记录按 `(created_at, rowid, id)` 稳定排序，每组选规范记录（验证级别高→置信度高→来源多→创建/插入顺序早）；合并标签/实体/文件/错误码/版本范围、取最大置信度、追加全部来源；重复记录 `status=superseded` + `metadata.consolidated_into` + `record_links(consolidates)`；重建中心；`dry_run` 仅报告 | `consolidate` |
 | 遗忘 | `memory_forget` | 见 §9.5：墓碑先写→立即隐藏→同步清理→墓碑 `done` | `forget` |
 | 分区管理 | `memory_partition` | list/create/rename/update/delete/rebuild/recluster/assign | `partition_*` |
 | 预取 | `memory_prefetch` | 写 `prefetch_cache` 并预热 `_vector_cache` | `prefetch` |
@@ -592,7 +592,7 @@ score = 0.50 * vector
 2. **迭代**：按最近中心（余弦最大）分配；更新中心为簇内向量均值并 L2 归一；空簇从离其当前中心最远的点借一个；分配不变或达到 `max_iter` 停止。
 3. **返回**：`labels, centroids, inertia (= Σ(1 - cos(x, c_label))), iterations`。
 4. **簇数**：`suggest_cluster_count(n) = max(2, min(n, ceil(sqrt(n/2))))`（`n>=2`）；`n<2` 不聚类。
-5. **应用**：`recluster(scope, project, k=None, seed=0, apply=True)` 创建/更新 `auto_clusters` 父分区与 `auto_cluster_1..k` 叶子（`routable=1`），把记录主分区改为对应叶子，重建中心并重算 spill；`apply=False` 仅预览。相同向量与 `seed` 产生相同结果（测试覆盖确定性）。
+5. **应用**：`recluster(scope, project, k=None, seed=0, apply=True)` 创建/更新 `auto_clusters` 父分区与 `auto_cluster_1..k` 叶子（`routable=1`），把记录主分区改为对应叶子，重建中心并重算 spill；`apply=False` 仅预览。调用方按 `(content_hash, created_at, rowid, id)` 稳定排序输入，相同向量与 `seed` 必然产生相同结果（测试覆盖确定性及跨 manager/插入顺序重放）。
 
 ### 6.9 Prefetch 与缓存
 
@@ -1193,12 +1193,12 @@ D3 avg_tokens=778.0  Recall=1.000 nDCG=0.978  latency_p95=6.76ms          vs_A=3
 
 | 命令 | 期望 |
 | --- | --- |
-| `python -m pytest -q` | `91 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
+| `python -m pytest -q` | `93 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
 | `python scripts/demo.py` | 完整演示闭环，退出码 0 |
 | `python scripts/evaluate_cases.py --experiment` | 45 条评测 + A/B/C/D1/D2/D3 汇总 |
 | `python scripts/install_hooks.py --dry-run` | 打印 8 个事件合并计划与 TOML 片段，不写任何文件（退出码 0） |
 
-测试模块清单（11 个，共 91 项）：`test_embedding.py`（8）、`test_security.py`（12）、`test_routing.py`（12）、`test_partitions.py`（6）、`test_scope.py`（4）、`test_lifecycle.py`（10）、`test_ranking_pack.py`（7）、`test_evaluation.py`（7）、`test_mcp.py`（6）、`test_hooks.py`（11）、`test_install_hooks.py`（6）。另含 `conftest.py` 公共夹具。
+测试模块清单（11 个，共 93 项）：`test_embedding.py`（8）、`test_security.py`（12）、`test_routing.py`（12）、`test_partitions.py`（7）、`test_scope.py`（4）、`test_lifecycle.py`（11）、`test_ranking_pack.py`（7）、`test_evaluation.py`（7）、`test_mcp.py`（6）、`test_hooks.py`（11）、`test_install_hooks.py`（6）。另含 `conftest.py` 公共夹具。
 
 测试覆盖的审查意见核心项：权限/越权隔离（`test_scope.py`、`test_mcp.py`）、脱敏（`test_security.py`、`test_lifecycle.py`）、幂等/去重/乐观并发（`test_lifecycle.py`）、墓碑先隐藏与续删（`test_lifecycle.py`）、路由/全库回退/SOAR（`test_routing.py`）、K-Means 确定性（`test_partitions.py`）、重排/预算打包/注入阈值与 seen 令牌（`test_ranking_pack.py`）、指标与 A/B/C/D（`test_evaluation.py`）、MCP 协议/只读 profile/错误码（`test_mcp.py`）、8 类 Hook/fail-open/超时/日志脱敏/队列（`test_hooks.py`）、安装器幂等/备份/dry-run（`test_install_hooks.py`）。
 
@@ -1443,5 +1443,5 @@ python scripts/install_hooks.py --write-config --readwrite
 | 预算默认 | context 2000、hook 2000、session 900、pre-tool 600；单条 360 字符 |
 | 去重令牌 | `record_id#content_hash[:12]`；Hook 任务键 `task_id` > `turn:{turn_id}` > `default`，PreToolUse 加 `:pretool` |
 | 评测集 | `examples/eval_cases.jsonl`（45 条：36 可答 + 9 负例）；负例阈值 0.35 |
-| 测试 | 11 个模块 91 项 pytest，全部临时目录、无网络 |
+| 测试 | 11 个模块 93 项 pytest，全部临时目录、无网络 |
 

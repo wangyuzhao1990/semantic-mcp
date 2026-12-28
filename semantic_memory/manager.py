@@ -995,9 +995,12 @@ class MemoryManager:
         threshold = self.config.consolidate_threshold if similarity_threshold is None else float(similarity_threshold)
         threshold = max(0.0, min(1.0, threshold))
         records = self.store.list_records(scope, project, statuses=("active",))
-        records.sort(key=lambda r: r["id"])
         if len(records) < 2:
             return {"groups": [], "group_count": 0, "merged_count": 0, "dry_run": dry_run}
+        # 确定性排序：按创建时间（同毫秒用插入顺序 rowid，再不济用 id），不依赖随机 uuid。
+        rowids = self.store.get_rowids([r["id"] for r in records])
+        records.sort(key=lambda r: (str(r.get("created_at") or ""), rowids.get(r["id"], 0), r["id"]))
+        order_index = {r["id"]: idx for idx, r in enumerate(records)}
 
         parent = {r["id"]: r["id"] for r in records}
 
@@ -1010,8 +1013,8 @@ class MemoryManager:
         def union(a: str, b: str) -> None:
             ra, rb = find(a), find(b)
             if ra != rb:
-                # 固定按字典序选根，保证确定性
-                if ra < rb:
+                # 固定按创建/插入顺序（较小下标）选根，保证结果不依赖随机 id。
+                if order_index[ra] <= order_index[rb]:
                     parent[rb] = ra
                 else:
                     parent[ra] = rb
@@ -1041,7 +1044,7 @@ class MemoryManager:
         for rec in records:
             groups_map.setdefault(find(rec["id"]), []).append(rec)
         groups = [members for members in groups_map.values() if len(members) > 1]
-        groups.sort(key=lambda members: sorted(m["id"] for m in members)[0])
+        groups.sort(key=lambda members: min(order_index[m["id"]] for m in members))
 
         sources_map = self.store.get_sources_map([r["id"] for r in records])
         report_groups: list[dict[str, Any]] = []
@@ -1050,7 +1053,13 @@ class MemoryManager:
             def rank(rec: Mapping[str, Any]) -> tuple[Any, ...]:
                 val_rank = VALIDATION_RANK.get(rec.get("validation", "observation"), 0)
                 src_len = len(sources_map.get(rec["id"], []))
-                return (-val_rank, -float(rec.get("confidence", 0.0)), -src_len, rec["id"])
+                return (
+                    -val_rank,
+                    -float(rec.get("confidence", 0.0)),
+                    -src_len,
+                    str(rec.get("created_at") or ""),
+                    rowids.get(rec["id"], 0),
+                )
 
             ordered = sorted(members, key=rank)
             canonical = ordered[0]
@@ -1282,7 +1291,17 @@ class MemoryManager:
         scope = self.resolve_scope(scope)
         project = self.resolve_project(project)
         records = [r for r in self.store.list_records(scope, project, statuses=("active",)) if r.get("has_embedding")]
-        records.sort(key=lambda r: r["id"])
+        # 稳定输入顺序：content_hash 优先（与运行时的随机 uuid/时间戳无关），
+        # 同内容再按 created_at 与插入顺序 rowid 兜底，保证相同数据 + seed 聚类完全可复现。
+        rowids = self.store.get_rowids([r["id"] for r in records])
+        records.sort(
+            key=lambda r: (
+                str(r.get("content_hash") or ""),
+                str(r.get("created_at") or ""),
+                rowids.get(r["id"], 0),
+                r["id"],
+            )
+        )
         if len(records) < 2:
             raise ValidationError("可聚类记录不足 2 条（需要带向量的 active 记录）")
         vectors = self.store.get_embeddings([r["id"] for r in records])

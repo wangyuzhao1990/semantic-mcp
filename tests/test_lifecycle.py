@@ -410,3 +410,51 @@ def test_maintenance_queue_enqueue_drain_and_scope_filter(make_config):
         assert {t1, other_id} <= done_ids
     finally:
         manager.close()
+
+
+def test_consolidate_canonical_is_deterministic_by_creation_order(tmp_path):
+    """回归：canonical 必须按创建/插入顺序确定，不依赖随机 uuid，多次重放先写入者始终保留。"""
+    from semantic_memory.config import Config
+
+    for i in range(8):
+        mgr = MemoryManager(Config(home=tmp_path / f"home-{i}", scope="test-scope", project="test-project", mcp_profile="readwrite"))
+        try:
+            first = mgr.store_memory(
+                title="数据库 索引",
+                content="PostgreSQL pgvector 索引优化方案。",
+                validation="verified",
+                source={"type": "manual", "ref": "m1"},
+            )
+            second = mgr.store_memory(
+                title="数据库 索引",
+                content="PostgreSQL pgvector 索引优化方案。",
+                validation="verified",
+                source={"type": "manual", "ref": "m2"},
+            )
+            report = mgr.consolidate()
+            assert report["group_count"] == 1 and report["merged_count"] == 1
+            assert report["groups"][0]["canonical_id"] == first["id"]
+            active = mgr.store.list_records("test-scope", "test-project", statuses=("active",))
+            assert [r["id"] for r in active] == [first["id"]]
+            assert mgr.get_record(second["id"])["status"] == "superseded"
+        finally:
+            mgr.close()
+
+    # 同一毫秒（created_at 相同）时按插入顺序 rowid 兜底
+    mgr = MemoryManager(Config(home=tmp_path / "same-ms", scope="test-scope", project="test-project", mcp_profile="readwrite"))
+    try:
+        first = mgr.store_memory(title="数据库 索引", content="PostgreSQL pgvector 索引优化方案。", validation="verified", source={"type": "manual", "ref": "m1"})
+        second = mgr.store_memory(title="数据库 索引", content="PostgreSQL pgvector 索引优化方案。", validation="verified", source={"type": "manual", "ref": "m2"})
+        with mgr.store._lock:
+            mgr.store.conn.execute(
+                "UPDATE memories SET created_at=? WHERE id IN (?,?)",
+                ("2026-01-01T00:00:00.000Z", first["id"], second["id"]),
+            )
+            mgr.store.conn.commit()
+        report = mgr.consolidate()
+        assert report["groups"][0]["canonical_id"] == first["id"]
+        assert mgr.get_record(second["id"])["status"] == "superseded"
+        active = mgr.store.list_records("test-scope", "test-project", statuses=("active",))
+        assert [r["id"] for r in active] == [first["id"]]
+    finally:
+        mgr.close()
