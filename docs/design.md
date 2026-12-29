@@ -2,7 +2,7 @@
 
 - 文档版本：1.0（2026-12-28）
 - 对应代码版本：`semantic-memory 0.1.0`
-- 状态：阶段 1–2 已实现并有自动化测试（106 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
+- 状态：阶段 1–2 已实现并有自动化测试（115 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
 - 范围：Codex CLI 的本地语义记忆服务（MCP stdio 工具 + 8 个生命周期 Hooks），以及未来与 vLLM 协同的边界与实验设计。Codex CLI 本身不做修改（源方案中的 3.3 Rust 源码方案仅列为路线）。
 
 ---
@@ -370,7 +370,7 @@ CREATE TABLE partitions (
 
 - `scope='*'`：全局系统模板分区（21 个默认模板、`auto_clusters` 父分区），所有 scope 可见，scoped API 对全局模板只读。
 - `scope=<scope>`：该 scope 自有分区（自定义分区、`auto_cluster_*` 叶子），仅本 scope 可见与可修改。
-- 旧库迁移：打开数据库时若 `partitions` 缺少 `scope` 列，自动 `ALTER TABLE partitions ADD COLUMN scope TEXT NOT NULL DEFAULT '*'`；随后把 `is_system=0` 的既有分区归属到当前默认 scope（`MemoryStore(default_scope=config.scope)`，直接构造时缺省 `'default'`），`is_system=1` 保持 `'*'`。
+- 旧库迁移：打开数据库时若 `partitions` 缺少 `scope` 列，自动 `ALTER TABLE partitions ADD COLUMN scope TEXT NOT NULL DEFAULT '*'`；`is_system=1` 的系统模板保持 `'*'`；`is_system=0` 的既有分区按 `record_partitions JOIN memories` 的成员 scope 多数/最早记录推断归属（按成员数降序、最早链接时间与 scope 字典序确定性 tiebreak），无任何成员链接时回退当前默认 scope（`MemoryStore(default_scope=config.scope)`，直接构造时缺省 `'default'`），因此多次/跨 scope 首次打开旧库不会把分区归属错配给首个 opener。
 
 `memories`：
 
@@ -398,7 +398,7 @@ CREATE TABLE memories (
 
 `record_partitions`：`record_id, partition_id, role CHECK(role IN ('primary','spill')), similarity REAL, spill_score REAL, residual_orthogonality REAL, created_at`，PK `(record_id, partition_id)`。写入链接时校验 `partition_id` 存在且其 `scope` 为 `'*'` 或与记录 `scope` 相同，跨 scope 链接被拒绝。
 
-`partition_centers`：`scope, project, partition_id, center TEXT(JSON), member_count INTEGER, updated_at`，PK `(scope, project, partition_id)`。中心为分区内 `active` 记录向量的均值并 L2 归一（`mean_vector`/`normalize_vector`）。
+`partition_centers`：`scope, project, partition_id, center BLOB, member_count INTEGER, updated_at`，PK `(scope, project, partition_id)`。`center` 为 float32 小端 BLOB（`pack_embedding`/`unpack_embedding`），内容是分区内 `active` 记录向量的均值并 L2 归一（`mean_vector`/`normalize_vector`）。
 
 `record_links`：`from_record_id, to_record_id, relation, created_at`，PK `(from_record_id, to_record_id, relation)`。
 
@@ -455,7 +455,7 @@ CREATE TABLE memories (
 | 操作 | 入口 | 行为摘要 | 审计 `action` |
 | --- | --- | --- | --- |
 | 写入 | `memory_store`；Hook PostToolUse/PreCompact/PostCompact/Stop | 校验→脱敏→哈希→幂等检查→内容去重→插入 memories + version 1→嵌入→主分区与 spill→审计 | `store` / `store_dedupe_hit` |
-| 原地更新 | `memory_update`（`supersede=false`） | 校验 `expected_version`→脱敏→保存旧版本快照到 `memory_versions`→更新字段（内容变则刷新自动摘要并重嵌入）→重新归属分区（显式分区优先，否则保留原主分区并重算 spill）→version+1→审计 | `update` |
+| 原地更新 | `memory_update`（`supersede=false`） | 校验 `expected_version`→脱敏→保存旧版本快照到 `memory_versions`→更新字段（内容变则刷新自动摘要并重嵌入；未显式给 `confidence` 而改 `validation` 时按默认置信度重算）→重新归属分区（显式分区优先，否则保留原主分区并重算 spill）→version+1→审计 | `update` |
 | 取代更新 | `memory_update(supersede=true)` | 校验 `expected_version`→创建新 ID 记录→旧记录 `status=superseded` 且 `metadata.superseded_by=新ID`→新记录 `metadata.supersedes=旧ID`→`record_links(supersedes)`→审计 | `update_supersede` |
 | 失效/归档 | `memory_update(status="invalidated"/"archived")` 或 `memory_invalidate`/`memory_archive` 辅助 | 更新状态，不再参与检索/注入 | `invalidate` / `archive` |
 | 合并 | `memory_consolidate` | 并查集按内容哈希（`by_hash`）与向量余弦 ≥ 阈值（默认 0.94）分组；记录按 `(created_at, rowid, id)` 稳定排序，每组选规范记录（验证级别高→置信度高→来源多→创建/插入顺序早）；合并标签/实体/文件/错误码/版本范围、取最大置信度、追加全部来源；重复记录 `status=superseded` + `metadata.consolidated_into` + `record_links(consolidates)`；重建中心；`dry_run` 仅报告 | `consolidate` |
@@ -525,7 +525,7 @@ spill_score_j = (1 - alpha) * max(0, sim_j) + alpha * orth_j   # alpha 默认 0.
 
 选定目标分区集合 `P*`（显式 `partition`/`partitions`，或路由结果，或 `"all"`，或回退全库）后：
 
-1. **候选召回**：对 `P*` 中每个分区通过 `record_partitions` 取归属记录（主+spill），按 scope/project 过滤并排除非 `active` 与墓碑；用 `_vector_cache` 向量（按全局唯一 `record_id` 缓存，上限 2048，先进先出淘汰；只装载经 scope/project 校验的记录；未命中则解析 `memories.embedding` 并回填缓存）计算 `cos(q, x)`，每分区取前 `per_partition_limit`（默认 40）。若 `use_prefetch=True` 且命中未过期 `prefetch_cache`，则跳过分区候选召回，直接对缓存 ID 集合打分（§6.9），缓存记录数计入 `prefetch_hits`。
+1. **候选召回**：对 `P*` 中每个分区通过 `record_partitions` 取归属记录（主+spill），按 scope/project 过滤并排除非 `active` 与墓碑；用 `_vector_cache` 向量（按全局唯一 `record_id` 缓存，上限 2048，先进先出淘汰；只装载经 scope/project 校验的记录；未命中则解析 `memories.embedding` 并回填缓存）计算 `cos(q, x)`，每分区取前 `per_partition_limit`（默认 40）。若未显式指定 `partition`/`partitions`、`use_prefetch=True` 且命中未过期 `prefetch_cache`，则跳过分区候选召回，直接对缓存 ID 集合打分（§6.9），缓存记录数计入 `prefetch_hits`；显式分区过滤始终优先于预取快捷路径（不会返回请求分区之外的缓存记录，此时 `prefetch_hits=0`）。
 2. **合并去重**：多分区命中同一记录时按记录 ID 合并为一条，`matched_partitions` 记录来源分区，向量相似度取最大值；合并后候选数记为 `candidate_count`。
 3. **过滤**：`kind`、`validation`、`tags` 过滤；`status` 必须为 `active`；tombstone 隐藏。
 4. **池化**：按 `(-vector_score, id)` 排序并截断到 `recall_limit`（默认 80），得到 `pool_count`。
@@ -560,7 +560,7 @@ score = 0.50 * vector
 
 写入时的默认置信度按验证级别：`verified=0.85`、`observation=0.6`、`hypothesis=0.4`（`CONFIDENCE_DEFAULT`）；`VALIDATION_RANK = {verified: 3, observation: 2, hypothesis: 1}` 用于合并选规范记录与同分比较。
 
-返回的每条结果包含：记录字段（含 `id, scope, project, kind, title, summary, content_preview/content, tags, entities, files, version_range, error_codes, source, confidence, status, validation, version, created_at, updated_at, metadata`）、`vector_score`、`score`、`lexical_score`、`metadata_score`、`version_score`、`validation_score`、`prior_score`、`matched_partitions`。
+返回的每条结果包含：记录字段（含 `id, scope, project, kind, title, summary, content`（完整正文，写入时受 `max_content_chars=20000` 限制）, `tags, entities, files, version_range, error_codes, source, confidence, status, validation, version, created_at, updated_at, metadata`）、`vector_score`、`score`、`lexical_score`、`metadata_score`、`version_score`、`validation_score`、`prior_score`、`matched_partitions`。
 
 ### 6.6 自动注入的验证门槛与相关性闸门
 
@@ -604,7 +604,7 @@ score = 0.50 * vector
   - 传 `ids`：校验 scope 下 `active` 记录，写入 `prefetch_cache`（`record_ids`）并把其嵌入载入 `_vector_cache`。
   - 传 `query`：先执行一次检索取前 `top_k`（默认 10，1–50），缓存结果 ID 并预热向量。
   - 缓存键 `(scope, project, query_hash)`；TTL 默认 `prefetch_ttl_seconds=300`（1–86400）。
-- 检索时 `use_prefetch=True`（`memory_search` 或 D2 实验组）：若命中未过期缓存，直接对缓存 ID 集合做打分（优先使用 `_vector_cache`，未命中再读 SQLite 并回填），不再走分区候选召回；`prefetch_hits` 为实际从缓存集合打分的记录数，在返回元数据、`access_log.extra` 与 `build_context` 的访问日志中上报；未命中缓存则回退普通分区召回且 `prefetch_hits=0`。
+- 检索时 `use_prefetch=True`（`memory_search` 或 D2 实验组）：若未显式指定 `partition`/`partitions` 且命中未过期缓存，直接对缓存 ID 集合做打分（优先使用 `_vector_cache`，未命中再读 SQLite 并回填），不再走分区候选召回；`prefetch_hits` 为实际从缓存集合打分的记录数，在返回元数据、`access_log.extra` 与 `build_context` 的访问日志中上报；未命中缓存或存在显式 `partition`/`partitions` 过滤时回退普通分区候选召回且 `prefetch_hits=0`。
 - 可见性：`prefetch_cache` 按 scope/project 键隔离且只缓存 `active` 记录 ID；`_vector_cache` 只装载经 scope/project 校验的 `active` 记录向量（键为全局唯一 `record_id`，FIFO 上限 2048）；`forget` 会清除相关预取与向量缓存条目，记录内容更新会使旧向量缓存失效（§9.5）。
 
 ### 6.10 上下文打包（Context Packing）
@@ -704,7 +704,7 @@ score = 0.50 * vector
 ```json
 {
   "query": "...", "scope": "...", "project": "...",
-  "results": [ { "id": "...", "title": "...", "summary": "...", "content_preview": "...",
+  "results": [ { "id": "...", "title": "...", "summary": "...", "content": "...",
                  "kind": "...", "validation": "...", "status": "active", "version": 1,
                  "confidence": 0.85, "score": 0.4479, "vector_score": 0.62,
                  "lexical_score": 0.5, "metadata_score": 0.0, "version_score": 0.0,
@@ -721,11 +721,11 @@ score = 0.50 * vector
 ```
 
 - `include_context=true` 时追加 `context`（打包字符串）、`context_record_ids`、`context_token_estimate`、`context_token_budget`。
-- 截断/上限字段：`result_limit = top_k`；`truncated = (len(results) >= top_k) and (pool_count > len(results) or candidate_count > len(results))`；`candidate_count` 为合并去重后的候选数，`pool_count` 为截断到 `recall_limit` 后的池大小；单条 `content_preview` 与 `summary` 受长度限制。**不提供游标分页**（`top_k` 上限 50，路线见 §15）。
+- 截断/上限字段：`result_limit = top_k`；`truncated = (len(results) >= top_k) and (pool_count > len(results) or candidate_count > len(results))`；`candidate_count` 为合并去重后的候选数，`pool_count` 为截断到 `recall_limit` 后的池大小；`summary` 受写入/打包长度限制，`content` 为完整正文（受写入 `max_content_chars` 上限约束）。**不提供游标分页**（`top_k` 上限 50，路线见 §15）。
 
 #### 7.3.2 `memory_get`（只读，审查意见 6 新增）
 
-输入：`id`（必填；兼容别名 `record_id`）、`scope`（可选，默认配置）、`include_versions`（boolean，默认 false）、`trace_id`。
+输入：`id`（与兼容别名 `record_id` 至少提供一个；存在则优先 `id`）、`scope`（可选，默认配置）、`include_versions`（boolean，默认 false）、`trace_id`。
 
 输出：`{record, record_id, scope, project, version, content_truncated, version_count, trace_id}`。
 
@@ -745,7 +745,7 @@ score = 0.50 * vector
 输入：`action`（枚举 `list/create/rename/update/delete/rebuild/recluster/assign`，默认 `list`）、`scope`、`project`、`partition_id`、`name`、`description`、`parent_id`、`keywords`、`routable`、`reassign_to`（默认 `inbox`）、`recluster`（boolean，用于 `rebuild` 时同时重聚类）、`k`（≥1）、`seed`（默认 0）、`apply`（默认 true）、`record_id`、`trace_id`。
 
 - `list`：返回 `{scope, partition_count, partitions}`；仅包含全局模板（`scope='*'`）与本 scope 自有分区。
-- `create/rename/update/delete`：校验分区存在与 ID 规范；创建时生成 `scope=当前 scope` 的自定义分区，`parent_id` 必须对本 scope 可见（全局模板或本 scope 分区）；rename/update/delete 目标必须是本 scope 自有分区，全局模板或跨 scope 目标返回 `NOT_FOUND`（全局模板不可通过 scoped API 修改/删除）；删除时把该分区下本 scope 记录主分区重分配到 `reassign_to`（不存在或不可见则 `VALIDATION_ERROR`）。
+- `create/rename/update/delete`：校验分区存在与 ID 规范；创建时生成 `scope=当前 scope` 的自定义分区，`parent_id` 必须对本 scope 可见（全局模板或本 scope 分区）；rename/update/delete 目标必须是本 scope 自有分区，全局模板或跨 scope 目标返回 `NOT_FOUND`（全局模板不可通过 scoped API 修改/删除；本 scope 的系统自动聚类分区不可删除，返回 `VALIDATION_ERROR`）；删除时把该分区下本 scope 记录主分区重分配到 `reassign_to`（不存在或不可见则 `VALIDATION_ERROR`）。
 - `rebuild`：重算 `(scope, project)` 分区中心与记录归属/spill；`recluster=true` 时再执行 `recluster(apply=True)`。
 - `recluster`：默认 `apply=true`，返回 `{applied, scope, project, k, seed, inertia, iterations, clusters, records_total, partition_ids?}`。
 - `assign`：把 `record_id` 的主分区设为 `partition_id`（显式指定优先），并重算中心与 spill；记录或分区不存在/跨 scope 返回 `NOT_FOUND`。
@@ -760,7 +760,7 @@ score = 0.50 * vector
 
 输入：`id`（必填）、`changes`（对象，或兼容别名 `fields`）、`reason`（字符串）、`supersede`（boolean，默认 false）、`expected_version`（integer ≥1，可选）、`partition`（可选，显式改主分区）、`scope`、`trace_id`。
 
-- 允许字段 `_ALLOWED_UPDATE_FIELDS`：`title, content, summary, kind, tags, entities, files, version_range, error_codes, source, confidence, validation, status, metadata, session_id, task_id`；`session_id`/`task_id` 更新会同步写入当前行与版本快照。未知字段 → `VALIDATION_ERROR`（带 `field`）。记录不存在或跨 scope → `NOT_FOUND`。
+- 允许字段 `_ALLOWED_UPDATE_FIELDS`：`title, content, summary, kind, tags, entities, files, version_range, error_codes, source, confidence, validation, status, metadata, session_id, task_id`；`session_id`/`task_id` 更新会同步写入当前行与版本快照。未知字段 → `VALIDATION_ERROR`（`field` 为第一个未知字段名）。未显式提供 `confidence` 而更新 `validation` 时，按新 `validation` 的默认置信度（verified=0.85 / observation=0.6 / hypothesis=0.4）重算；仅更新其它字段时保留原 `confidence`；显式提供 `confidence` 时以显式值为准。记录不存在或跨 scope → `NOT_FOUND`。
 - `expected_version` 与当前 `memories.version` 不一致 → `VERSION_CONFLICT`（`field: "expected_version"`），不发生任何修改。
 - `supersede=true`：创建新 ID 记录，旧记录 `status=superseded`，`record_links(supersedes)`，审计 `update_supersede`。
 - 输出：`{record, record_id, version, changed, redactions, trace_id}`。
@@ -781,7 +781,7 @@ score = 0.50 * vector
 
 输入：`query`（string）或 `ids`（string[]，二选一至少一个）、`top_k`（1–50，默认 10）、`ttl_seconds`（1–86400，默认 300）、`scope`、`project`、`session_id`、`task_id`、`trace_id`。
 
-输出：`{scope, project, query_hash, record_ids, count, expires_at, prefetch_hits?, trace_id}`。供 Codex 在可预测的下一轮前预热；`memory_search(use_prefetch=true)` 使用。
+输出：`{scope, project, query_hash, record_ids, count, expires_at, ttl_seconds, trace_id}`。供 Codex 在可预测的下一轮前预热；`memory_search(use_prefetch=true)` 使用。
 
 ### 7.4 幂等、内容去重、乐观并发与审计
 
@@ -822,7 +822,7 @@ score = 0.50 * vector
 - `max_content_chars`（默认 20000）、`max_title_chars`（200）、`max_query_chars`（8000）、`trace_id` 64、`idempotency_key` 128、列表字段（tags/entities/files/error_codes）最多 32 项且每项 ≤200 字符、单来源字段 ≤2000 字符。
 - 单次 `memory_search` 结果数上限 50；`include_context` 预算上限 16000 token；`memory_prefetch` top_k ≤50。
 - 返回体中不含其它 scope 的记录；`access_log.query_hash` 仅存哈希不存原文；错误信息不回显记录正文。
-- `memory_get` 可按 ID 取全文（受 `max_content_chars` 截断）；`memory_search` 返回预览摘要。
+- `memory_get` 可按 ID 取全文（受 `max_content_chars` 截断）；`memory_search` 返回完整 `content`（受写入上限约束）与 `summary`，打包上下文时摘要截断到 `context_item_chars`。
 
 ### 7.7 薄适配与常驻服务路线
 
@@ -878,11 +878,11 @@ Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户
 ### 8.4 超时、降级与日志
 
 - `execute_hook(event, payload, config)`：
-  1. 读取 `Config`（可用 `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` 调整，默认 4s，范围 0.2–60）。
+  1. 读取 `Config`（可用 `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` 调整，默认 10s，与 `examples/hooks.json` 中最大的命令超时对齐，范围 0.2–60）。
   2. 在**守护线程**中运行处理函数，`join(timeout)`；超时不等待线程（daemon 不阻塞进程退出），记录 `status="timeout"`，返回 `None`，stderr 打印提示。
   3. 任何异常捕获：记录 `status="error"`（`error` 字段），`cfg.debug` 时打印 traceback 到 stderr；返回 `None`。不抛出、不改变退出码。
   4. 处理结果通过 `_write_hook_log` 追加到 `logs/hooks.jsonl`。
-- **日志脱敏**：写日志前对整条 JSON 做 `redact_text(json.dumps(log_record)).text`（见 §9.3），只记录元数据：`ts, event, trace_id, latency_ms, session_id, task_id, turn_id, cwd, tool, status, record_ids, linked_ids, verified_ids, hypothesis_ids, token_estimate, observation_status, fallback_full_search, maintenance_task_id, maintenance_processed, timeout, error`。**不记录 prompt、工具输出原文、记忆正文**。
+- **日志脱敏**：写日志前对整条 JSON 做 `redact_text(json.dumps(log_record)).text`（见 §9.3），只记录元数据：`ts, event, trace_id, latency_ms, session_id, task_id, turn_id, cwd, tool, status, record_ids, linked_ids, verified_ids, hypothesis_ids, token_estimate, observation_status, fallback_full_search, maintenance_task_id, maintenance_processed, timeout_seconds, internal_ms, error`。**不记录 prompt、工具输出原文、记忆正文**。
 - `trace_id = hk_<12位十六进制>`，同时透传给 `MemoryManager.current_trace_id`，写入 `access_log.extra.trace_id` 与审计 detail。
 - 日志目录不可写等日志失败被忽略，不影响主流程。
 - 当前**未实现**熔断器（连续失败后暂停调用）与指数退避重试（Hook 侧应保持轻量快速，失败即开放）；列为路线（§15）。若需限流可在 Codex 配置侧降低调用频率或关闭特定事件。
@@ -924,7 +924,7 @@ Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户
 | --- | --- | --- | --- | --- |
 | 生命周期 Hook 事件（`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `PostCompact`, `Stop`, `SessionEnd`） | 事件触发时以 stdin 传 JSON，读取 stdout 的 `hookSpecificOutput` | 事件名必须与配置键完全一致 | 事件名按源方案 3.2 节与公开文档命名；输入解析容错；未知字段忽略 | 固定据以验证的版本号（建议写入团队 README/升级检查单）；升级前重跑 `examples/hooks.json` 冒烟 |
 | `hookSpecificOutput.additionalContext` 注入 | 将 `additionalContext` 追加进模型上下文 | `hookEventName` 与事件匹配 | 已实现（`UserPromptSubmit`/`SessionStart`/`PreToolUse`） | 若不支持 `additionalContext`，仅 MCP 工具路径可用 |
-| 命令超时 `timeout`（秒） | 超时终止 Hook 进程 | `examples/hooks.json` 每项 `timeout` | 已给出 5/5/4/6/6/6/8/10 秒；Hook 自身还有守护线程超时（默认 4s） | 若版本不支持 `timeout` 字段，依赖 Hook 内超时 |
+| 命令超时 `timeout`（秒） | 超时终止 Hook 进程 | `examples/hooks.json` 每项 `timeout` | 已给出 5/5/4/6/6/6/8/10 秒；Hook 内部守护线程默认 10s（与示例最大超时对齐，可调） | 若版本不支持 `timeout` 字段，依赖 Hook 内超时 |
 | `PreToolUse` 工具名/参数 | 传入 `tool_name` 与 `tool_input` | — | 容错解析；读工具跳过规则为启发式，若版本工具名不同需调整 | — |
 | `PostToolUse` 响应体 | 传入 `tool_response`/`result` 等 | — | 多键兼容（`tool_response`, `toolResponse`, `tool_output`, `result`, `output`, `response`） | 大响应只取前 3000 字符摘要 |
 | `Stop` 提供的 `last_assistant_message` / `transcript_path` | 传入其中之一 | — | 都支持（transcript 尾部读取，上限 256KB/4000 字符） | 若均缺失，`Stop` 不产出记录 |
@@ -1199,12 +1199,12 @@ D3 avg_tokens=778.0  Recall=1.000 nDCG=0.978  latency_p95=6.76ms          vs_A=3
 
 | 命令 | 期望 |
 | --- | --- |
-| `python -m pytest -q` | `106 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
+| `python -m pytest -q` | `115 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
 | `python scripts/demo.py` | 完整演示闭环，退出码 0 |
 | `python scripts/evaluate_cases.py --experiment` | 45 条评测 + A/B/C/D1/D2/D3 汇总 |
 | `python scripts/install_hooks.py --dry-run` | 打印 8 个事件合并计划与 TOML 片段，不写任何文件（退出码 0） |
 
-测试模块清单（11 个，共 106 项）：`test_embedding.py`（8）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（9）、`test_scope.py`（7）、`test_lifecycle.py`（14）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（9）、`test_hooks.py`（12）、`test_install_hooks.py`（6）。另含 `conftest.py` 公共夹具。
+测试模块清单（11 个，共 115 项）：`test_embedding.py`（10）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（9）、`test_scope.py`（8）、`test_lifecycle.py`（16）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（12）、`test_hooks.py`（13）、`test_install_hooks.py`（6）。另含 `conftest.py` 公共夹具。
 
 测试覆盖的审查意见核心项：权限/越权隔离（`test_scope.py`、`test_mcp.py`）、脱敏（`test_security.py`、`test_lifecycle.py`）、幂等/去重/乐观并发（`test_lifecycle.py`）、墓碑先隐藏与续删（`test_lifecycle.py`）、路由/全库回退/SOAR（`test_routing.py`）、K-Means 确定性（`test_partitions.py`）、重排/预算打包/注入阈值与 seen 令牌（`test_ranking_pack.py`）、指标与 A/B/C/D（`test_evaluation.py`）、MCP 协议/只读 profile/错误码（`test_mcp.py`）、8 类 Hook/fail-open/超时/日志脱敏/队列（`test_hooks.py`）、安装器幂等/备份/dry-run（`test_install_hooks.py`）。
 
@@ -1343,7 +1343,7 @@ python scripts/install_hooks.py --write-config --readwrite
 | `SEMANTIC_MEMORY_CONTEXT_ITEM_CHARS` | `360` | 40–5000 单条摘要截断 |
 | `SEMANTIC_MEMORY_HOOK_TOKEN_BUDGET` | `2000` | ≥40，UserPromptSubmit 预算 |
 | `SEMANTIC_MEMORY_HOOK_SESSION_BUDGET` | `900` | ≥40，SessionStart 预算 |
-| `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` | `4.0` | 0.2–60，Hook 守护线程超时 |
+| `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` | `10.0` | 0.2–60，Hook 守护线程超时（默认对齐 examples 最大 timeout） |
 | `SEMANTIC_MEMORY_PRE_TOOL_TOKEN_BUDGET` | `600` | 40–20000，PreToolUse 预算 |
 | `SEMANTIC_MEMORY_INJECT_VALIDATIONS` | `verified` | 逗号分隔，仅允许 `verified,observation,hypothesis` 子集 |
 | `SEMANTIC_MEMORY_INJECT_MIN_SCORE` | `0.25` | 0–1 自动注入分数闸门；0 关闭 |
@@ -1449,5 +1449,5 @@ python scripts/install_hooks.py --write-config --readwrite
 | 预算默认 | context 2000、hook 2000、session 900、pre-tool 600；单条 360 字符 |
 | 去重令牌 | `record_id#content_hash[:12]`；Hook 任务键 `task_id` > `turn:{turn_id}` > `default`，PreToolUse 加 `:pretool` |
 | 评测集 | `examples/eval_cases.jsonl`（45 条：36 可答 + 9 负例）；负例阈值 0.35 |
-| 测试 | 11 个模块 106 项 pytest，全部临时目录、无网络 |
+| 测试 | 11 个模块 115 项 pytest，全部临时目录、无网络 |
 

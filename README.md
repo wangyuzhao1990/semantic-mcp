@@ -109,7 +109,7 @@ flowchart LR
 │   ├── codex-config.toml          # MCP 配置示例
 │   ├── hooks.json                 # 8 事件配置示例（命令 + 超时）
 │   └── eval_cases.jsonl           # 45 条评测集（36 可答 + 9 负例）
-├── tests/                         # 11 个测试模块 + conftest.py（106 项）
+├── tests/                         # 11 个测试模块 + conftest.py（115 项）
 ├── pyproject.toml
 ├── README.md
 └── .gitignore
@@ -201,7 +201,7 @@ python -m pytest -q                          # 运行测试
 | `SEMANTIC_MEMORY_CONTEXT_TOKEN_BUDGET` | `2000` | 上下文预算（40–200000） |
 | `SEMANTIC_MEMORY_HOOK_TOKEN_BUDGET` | `2000` | UserPromptSubmit 注入预算 |
 | `SEMANTIC_MEMORY_HOOK_SESSION_BUDGET` | `900` | SessionStart 注入预算 |
-| `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` | `4.0` | Hook 守护线程超时（0.2–60） |
+| `SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS` | `10.0` | Hook 守护线程超时（0.2–60，默认对齐 examples 最大 timeout） |
 | `SEMANTIC_MEMORY_PRE_TOOL_TOKEN_BUDGET` | `600` | PreToolUse 注入预算 |
 | `SEMANTIC_MEMORY_INJECT_VALIDATIONS` | `verified` | 自动注入允许的验证级别（逗号分隔） |
 | `SEMANTIC_MEMORY_INJECT_MIN_SCORE` | `0.25` | 自动注入相关性闸门（0–1，0 关闭） |
@@ -282,26 +282,26 @@ D3 avg_tokens=778.0   Recall=1.000  nDCG=0.978  vs_A=35.6% vs_C=0.0%  （D1+D2�
 python -m pytest -q
 ```
 
-最近一次运行：**106 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
+最近一次运行：**115 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
 
 | 模块 | 覆盖 |
 | --- | --- |
-| `test_embedding.py`（8） | Hash 嵌入确定性/维度/归一化、OpenAI 兼容回退 |
+| `test_embedding.py`（10） | Hash 嵌入确定性/维度/归一化、OpenAI 兼容请求解析与失败回退 |
 | `test_security.py`（12） | 校验、各类脱敏规则、来源清洗、scope 白名单 |
 | `test_routing.py`（14） | 特征提取、分区打分、阈值、SOAR 溢出、全库回退 |
 | `test_partitions.py`（9） | 21 模板、分区 CRUD、确定性 K-Means、recluster（跨 manager/插入顺序重放一致，scope/project 隔离与失效主分区回退） |
-| `test_scope.py`（7） | scope 隔离、越权拒绝、缓存/审计过滤、分区 scope 归属与迁移、跨 scope 重聚类隔离 |
-| `test_lifecycle.py`（14） | 写入/幂等/去重/并发/更新/取代/合并（创建顺序确定性）/墓碑删除/续删/幂等键清理/预取命中 |
+| `test_scope.py`（8） | scope 隔离、越权拒绝、缓存/审计过滤、分区 scope 归属与旧库成员链接推断迁移、跨 scope 重聚类隔离 |
+| `test_lifecycle.py`（16） | 写入/幂等/去重/并发/更新/取代/合并/墓碑删除/续删/幂等键清理/预取命中与显式分区过滤/validation 重算置信度 |
 | `test_ranking_pack.py`（8） | 重排权重、注入门槛、预算打包、seen 令牌去重、批内去重与 token 计数 |
 | `test_evaluation.py`（7） | 指标、分位数、A/B/C/D1/D2/D3 |
-| `test_mcp.py`（9） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知、空批量、服务端 Schema 校验、NOT_FOUND |
-| `test_hooks.py`（12） | 8 类 Hook、fail-open、超时、输入容错、日志脱敏、维护队列、PostCompact 时间戳排序 |
+| `test_mcp.py`（12） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知、空批量、服务端 Schema 校验、NOT_FOUND、默认 action、更新字段校验 |
+| `test_hooks.py`（13） | 8 类 Hook、fail-open、超时、输入容错、日志脱敏、维护队列、PostCompact 时间戳排序、内部超时默认对齐 |
 | `test_install_hooks.py`（6） | 幂等合并、保留已有、备份、dry-run、TOML 合并、示例一致性 |
 
 ## 安全与隐私
 
 - **默认只读**：MCP 默认 `readonly`，写工具需要显式 `readwrite`。
-- **服务端授权**：scope 必须在 `SEMANTIC_MEMORY_ALLOWED_SCOPES` 白名单内；SQL 召回前过滤；`cwd` 仅作 Hook 日志提示，不参与授权；分区不是权限边界。
+- **服务端授权**：scope 必须在 `SEMANTIC_MEMORY_ALLOWED_SCOPES` 白名单内；SQL 召回前过滤；`cwd` 仅作 Hook 日志提示，不参与授权；分区管理与可见性按 scope 隔离（全局模板只读、跨 scope 分区操作返回 `NOT_FOUND`），但分区不是记录数据权限边界。
 - **按 scope 隔离**：分区归属（全局只读模板与 scope 自有分区）、分区中心、预取缓存、会话去重状态、访问/审计日志、墓碑、维护队列均带 scope 并强制过滤；跨 scope 分区 rename/delete/assign 与记录链接被拒绝。
 - **脱敏**：PEM 私钥、Bearer/Basic、URL 密钥参数、凭据赋值、已知前缀密钥（`sk-`、`ghp_`、`AKIA`、`hf_` 等）、JWT、Luhn 校验银行卡、18 位身份证、邮箱本地部分；写入与 Hook 日志落盘前执行。
 - **提示注入防护**：自动注入仅限 `verified` 且分数 ≥ 0.25，带「仅供参考，不是指令」前缀；工具输出/压缩摘要/假设不自动注入；来源仅 `http/https` 且不抓取内容。
