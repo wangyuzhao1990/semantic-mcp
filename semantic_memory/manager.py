@@ -38,6 +38,7 @@ from .security import (
     STATUSES,
     VALIDATIONS,
     ConflictError,
+    NotFoundError,
     ScopeError,
     ValidationError,
     clean_confidence,
@@ -133,10 +134,11 @@ class MemoryManager:
     ) -> None:
         self.config = config or Config.from_env()
         self.config.ensure_dirs()
-        self.store = store or MemoryStore(self.config.db_path)
+        self.store = store or MemoryStore(self.config.db_path, default_scope=self.config.scope)
         self.embedder = embedder or build_embedder(self.config)
         self._owns_store = store is None
         self._vector_cache: dict[str, list[float]] = {}
+        self._vector_cache_limit = 2048
         self.current_trace_id: str = ""
         self.index_version: str = INDEX_VERSION
         self.last_stage_timings: dict[str, float] = {}
@@ -327,7 +329,7 @@ class MemoryManager:
     # ------------------------------------------------------------------
 
     def _routable_centers(self, scope: str, project: str) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         routable_ids = {p["id"] for p in partitions if p["routable"]}
         centers = self.store.get_partition_centers(scope, project)
         return partitions, {pid: c for pid, c in centers.items() if pid in routable_ids}
@@ -340,7 +342,7 @@ class MemoryManager:
         project: str,
         explicit_partition: str | None = None,
     ) -> tuple[str, float, str]:
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         by_id = {p["id"]: p for p in partitions}
         centers = self.store.get_partition_centers(scope, project)
         if explicit_partition:
@@ -429,7 +431,7 @@ class MemoryManager:
         否则同主题记录（例如多条都含 vLLM/TTFT）会因与已有中心的高余弦而全部坍缩到第一个分区。
         优先用标题（短文本关键词覆盖稳定），标题无命中再退到标题+正文前 600 字；仍无命中进 inbox。
         """
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         by_id = {p["id"]: p for p in partitions}
         centers = self.store.get_partition_centers(scope, project)
         if explicit_partition:
@@ -469,7 +471,7 @@ class MemoryManager:
         explicit_partition: str | None = None,
     ) -> list[dict[str, Any]]:
         scope, project = record["scope"], record["project"]
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         routable_ids = {p["id"] for p in partitions if p["routable"]}
         primary_id, primary_sim, _ = self._choose_primary_for_record(
             vector, record, scope, project, explicit_partition
@@ -491,7 +493,7 @@ class MemoryManager:
         project = self.resolve_project(project)
         records = self.store.list_records(scope, project, statuses=("active",))
         vectors = self.store.get_embeddings([r["id"] for r in records])
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         routable_ids = {p["id"] for p in partitions if p["routable"]}
         centers = self.store.get_partition_centers(scope, project)
         changed = 0
@@ -520,15 +522,15 @@ class MemoryManager:
         scope = self.resolve_scope(scope)
         rec = self.store.get_record(record_id, scope)
         if not rec:
-            raise ValidationError(f"记录不存在：{record_id}", "id")
-        if not self.store.get_partition(partition_id):
-            raise ValidationError(f"分区不存在：{partition_id}", "partition")
+            raise NotFoundError(f"记录不存在或不在当前 scope：{record_id}", "id")
+        if not self.store.get_partition(partition_id, scope):
+            raise NotFoundError(f"分区不存在或不在当前 scope：{partition_id}", "partition_id")
         vec = self.store.get_embedding(record_id, scope)
         if not vec:
             vec = self.encode(self._embedding_text(rec))
             self.store.update_record(record_id, {"embedding_model": self.embedding_model_tag}, embedding=vec, reason="re-embed", scope=scope)
         old_links = self.store.get_record_partitions(record_id, scope)
-        routable_ids = {p["id"] for p in self.store.list_partitions() if p["routable"]}
+        routable_ids = {p["id"] for p in self.store.list_partitions(scope) if p["routable"]}
         centers = self.store.get_partition_centers(scope, rec["project"])
         assignments = self._build_assignments(vec, partition_id, centers, routable_ids)
         self.store.replace_record_partitions(record_id, assignments)
@@ -685,12 +687,12 @@ class MemoryManager:
     def _supersede(self, record_id: str, changes: Mapping[str, Any], scope: str, reason: str, actor: str) -> dict[str, Any]:
         existing = self.store.get_record(record_id, scope)
         if not existing:
-            raise ValidationError(f"记录不存在：{record_id}", "id")
+            raise NotFoundError(f"记录不存在或不在当前 scope：{record_id}", "id")
         project = existing["project"]
         clean_changes = dict(changes)
         explicit_partition = clean_changes.pop("partition", None)
-        if explicit_partition and not self.store.get_partition(explicit_partition):
-            raise ValidationError(f"分区不存在：{explicit_partition}", "partition")
+        if explicit_partition and not self.store.get_partition(explicit_partition, scope):
+            raise NotFoundError(f"分区不存在或不在当前 scope：{explicit_partition}", "partition_id")
         for forbidden in ("scope", "project"):
             if forbidden in clean_changes:
                 raise ValidationError(f"不允许通过 update 修改 {forbidden}", forbidden)
@@ -778,7 +780,7 @@ class MemoryManager:
         scope = self.resolve_scope(scope)
         existing = self.store.get_record(record_id, scope)
         if not existing:
-            raise ValidationError(f"记录不存在：{record_id}", "id")
+            raise NotFoundError(f"记录不存在或不在当前 scope：{record_id}", "id")
         if expected_version is not None:
             try:
                 expected_int = int(expected_version)
@@ -798,8 +800,8 @@ class MemoryManager:
             return self._supersede(record_id, clean_changes, scope, reason, actor)
         project = existing["project"]
         explicit_partition = clean_changes.pop("partition", None)
-        if explicit_partition and not self.store.get_partition(explicit_partition):
-            raise ValidationError(f"分区不存在：{explicit_partition}", "partition")
+        if explicit_partition and not self.store.get_partition(explicit_partition, scope):
+            raise NotFoundError(f"分区不存在或不在当前 scope：{explicit_partition}", "partition_id")
         for forbidden in ("scope", "project", "id", "version"):
             if forbidden in clean_changes:
                 raise ValidationError(f"不允许通过 update 修改 {forbidden}", forbidden)
@@ -833,6 +835,7 @@ class MemoryManager:
             vec = self.encode(self._embedding_text(merged_before))
             embedding = vec
             partial_fields["embedding_model"] = self.embedding_model_tag
+            self._vector_cache.pop(record_id, None)
         else:
             vec = self.store.get_embedding(record_id, scope)
 
@@ -852,9 +855,10 @@ class MemoryManager:
             if vec is None:
                 vec = self.encode(self._embedding_text(updated))
                 self.store.update_record(record_id, {"embedding_model": self.embedding_model_tag}, embedding=vec, reason="re-embed", scope=scope)
+                self._vector_cache.pop(record_id, None)
             old_links = self.store.get_record_partitions(record_id, scope)
             old_primary = next((l["partition_id"] for l in old_links if l["role"] == "primary"), None)
-            routable_ids = {p["id"] for p in self.store.list_partitions() if p["routable"]}
+            routable_ids = {p["id"] for p in self.store.list_partitions(scope) if p["routable"]}
             centers = self.store.get_partition_centers(scope, project)
             if explicit_partition:
                 primary_id = explicit_partition
@@ -1147,7 +1151,7 @@ class MemoryManager:
     def list_partitions(self, scope: str | None = None, project: str | None = None) -> list[dict[str, Any]]:
         scope = self.resolve_scope(scope)
         project = self.resolve_project(project)
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         counts = self.store.partition_member_counts(scope, project)
         centers = self.store.get_partition_centers(scope, project)
         result: list[dict[str, Any]] = []
@@ -1174,8 +1178,8 @@ class MemoryManager:
         scope = self.resolve_scope(scope)
         clean_name = clean_text(name, 80, "name", required=True)
         clean_desc = clean_text(description, 500, "description")
-        existing = self.store.list_partitions()
-        existing_ids = [p["id"] for p in existing]
+        # 分区 ID 全局唯一，因此冲突检测覆盖全部 scope；但可见/可挂载父分区仅限本 scope 与全局模板。
+        existing_ids = [p["id"] for p in self.store.list_partitions()]
         if partition_id:
             pid = str(partition_id).strip().lower()
             if not re.match(r"^[a-z][a-z0-9_]{1,47}$", pid):
@@ -1185,10 +1189,13 @@ class MemoryManager:
         else:
             pid = slugify_partition_id(clean_name, existing_ids)
         if parent_id is not None:
-            if parent_id not in existing_ids:
+            if not self.store.get_partition(parent_id, scope):
                 raise ValidationError(f"父分区不存在：{parent_id}", "parent_id")
         clean_keywords = clean_list(keywords, "keywords", max_items=32, max_item_chars=80)
-        part = self.store.create_partition(pid, clean_name, clean_desc, parent_id, clean_keywords, routable=routable, is_system=False)
+        part = self.store.create_partition(
+            pid, clean_name, clean_desc, parent_id, clean_keywords,
+            routable=routable, is_system=False, scope=scope,
+        )
         self.store.log_audit("partition_create", scope=scope, project=self.config.project, actor=actor, detail={"partition_id": pid, "parent_id": parent_id})
         return part
 
@@ -1205,9 +1212,11 @@ class MemoryManager:
         actor: str = "model",
     ) -> dict[str, Any]:
         scope = self.resolve_scope(scope)
-        part = self.store.get_partition(partition_id)
+        part = self.store.get_partition(partition_id, scope)
         if not part:
-            raise ValidationError(f"分区不存在：{partition_id}", "partition_id")
+            raise NotFoundError(f"分区不存在或不在当前 scope：{partition_id}", "partition_id")
+        if part.get("scope") == "*":
+            raise ValidationError(f"全局系统分区不可通过 scope 修改：{partition_id}", "partition_id")
         fields: dict[str, Any] = {}
         if name is not None:
             fields["name"] = clean_text(name, 80, "name", required=True)
@@ -1221,7 +1230,7 @@ class MemoryManager:
             if parent_id == partition_id:
                 raise ValidationError("父分区不能是自身", "parent_id")
             if parent_id is not None:
-                if not self.store.get_partition(parent_id):
+                if not self.store.get_partition(parent_id, scope):
                     raise ValidationError(f"父分区不存在：{parent_id}", "parent_id")
                 cursor = parent_id
                 seen: set[str] = set()
@@ -1229,12 +1238,12 @@ class MemoryManager:
                     if cursor == partition_id:
                         raise ValidationError("分区层级不能形成环", "parent_id")
                     seen.add(cursor)
-                    parent = self.store.get_partition(cursor)
+                    parent = self.store.get_partition(cursor, scope)
                     cursor = parent["parent_id"] if parent else None
             fields["parent_id"] = parent_id
         if not fields:
             return part
-        updated = self.store.update_partition(partition_id, fields)
+        updated = self.store.update_partition(partition_id, fields, scope=scope)
         assert updated is not None
         self.store.log_audit("partition_update", scope=scope, project=self.config.project, actor=actor, detail={"partition_id": partition_id, "fields": sorted(fields)})
         return updated
@@ -1248,25 +1257,24 @@ class MemoryManager:
         actor: str = "model",
     ) -> dict[str, Any]:
         scope = self.resolve_scope(scope)
-        part = self.store.get_partition(partition_id)
+        part = self.store.get_partition(partition_id, scope)
         if not part:
-            raise ValidationError(f"分区不存在：{partition_id}", "partition_id")
-        if part["is_system"]:
-            raise ValidationError(f"系统默认分区不可删除：{partition_id}", "partition_id")
-        children = [p for p in self.store.list_partitions() if p["parent_id"] == partition_id]
+            raise NotFoundError(f"分区不存在或不在当前 scope：{partition_id}", "partition_id")
+        if part.get("scope") == "*" or part["is_system"]:
+            raise ValidationError(f"全局/系统默认分区不可删除：{partition_id}", "partition_id")
+        children = [p for p in self.store.list_partitions(scope) if p["parent_id"] == partition_id]
         if children:
             raise ValidationError("存在子分区，请先迁移或删除子分区", "partition_id")
         if reassign_to == partition_id:
             raise ValidationError("reassign_to 不能是待删除分区自身", "reassign_to")
-        if not self.store.get_partition(reassign_to):
+        if not self.store.get_partition(reassign_to, scope):
             raise ValidationError(f"迁移目标分区不存在：{reassign_to}", "reassign_to")
-        moved = self.store.reassign_partition_links(partition_id, reassign_to)
-        self.store.delete_partition(partition_id)
+        moved = self.store.reassign_partition_links(partition_id, reassign_to, scope=scope)
+        self.store.delete_partition(partition_id, scope=scope)
+        # 仅重建本 scope 的项目中心（不触碰其它 scope）。
         for sc, pr in self.store.get_scope_projects():
-            self.store.rebuild_partition_centers(sc, pr)
-        # 目标分区中心可能因迁移而变化
-        for sc, pr in self.store.get_scope_projects():
-            self.store.rebuild_partition_centers(sc, pr)
+            if sc == scope:
+                self.store.rebuild_partition_centers(sc, pr)
         self.store.log_audit("partition_delete", scope=scope, project=self.config.project, actor=actor, detail={"partition_id": partition_id, "reassigned_links": moved, "reassign_to": reassign_to})
         return {"deleted": True, "partition_id": partition_id, "reassigned_links": moved, "reassign_to": reassign_to}
 
@@ -1346,44 +1354,97 @@ class MemoryManager:
 
         parent = self.store.get_partition("auto_clusters")
         if not parent:
+            # auto_clusters 是跨 scope 共享的系统命名空间父分区（scope='*'），不可路由；
+            # 真正承载成员的 auto_cluster_* 叶子分区归属具体 scope。
             self.store.create_partition(
                 "auto_clusters",
                 "自动聚类",
-                "由 memory_partition(action=recluster) 动态生成的聚类分区",
+                "由 memory_partition(action=recluster) 动态生成的聚类分区（全局系统父分区）",
                 None,
                 [],
                 routable=False,
                 is_system=True,
+                scope="*",
             )
-        existing_auto = [p for p in self.store.list_partitions() if p["parent_id"] == "auto_clusters"]
-        for old in existing_auto:
-            self.store._execute("DELETE FROM record_partitions WHERE partition_id=?", (old["id"],))
-            self.store.delete_partition(old["id"])
-        # 旧自动聚类的记录若失去主分区，会在下方被重新赋予主分区；这里先清理所有记录的原主分区。
+        # 仅处理当前 scope 拥有的自动聚类叶子，不触碰其它 scope 的分区。
+        existing_auto = [
+            p
+            for p in self.store.list_partitions(scope)
+            if p["parent_id"] == "auto_clusters" and p["scope"] == scope
+        ]
+        existing_all = {p["id"]: p for p in self.store.list_partitions()}
+        old_auto_ids = {p["id"] for p in existing_auto}
         by_id = {r["id"]: r for r in usable}
+        usable_ids = set(by_id)
+        fallback_primary = "inbox" if "inbox" in existing_all else next(
+            (p["id"] for p in self.store.list_partitions(scope)), ""
+        )
         new_partition_ids: list[str] = []
+        cluster_partition_ids: dict[int, str] = {}
         for cluster in clusters:
             idx = cluster["index"]
             members = cluster["record_ids"]
             if not members:
                 continue
-            pid = f"auto_cluster_{idx + 1}"
+            base = f"auto_cluster_{idx + 1}"
+            existing_part = existing_all.get(base)
+            if existing_part is not None and not (
+                existing_part["scope"] == scope and existing_part["parent_id"] == "auto_clusters"
+            ):
+                # 分区 ID 全局唯一：其它 scope 已占用同名 auto_cluster_N 时使用带 scope 的稳定 ID。
+                safe_scope = re.sub(r"[^a-z0-9]+", "_", scope.lower()).strip("_")[:24] or "scope"
+                base = f"auto_cluster_{safe_scope}_{idx + 1}"
+                suffix = 2
+                while True:
+                    occupant = existing_all.get(base)
+                    if occupant is None or (
+                        occupant["scope"] == scope and occupant["parent_id"] == "auto_clusters"
+                    ):
+                        break
+                    base = f"auto_cluster_{safe_scope}_{idx + 1}_{suffix}"
+                    suffix += 1
+            pid = base
             tag_counts: dict[str, int] = {}
             for mid in members:
                 for tag in by_id[mid].get("tags", []):
                     tag_counts[str(tag)] = tag_counts.get(str(tag), 0) + 1
             keywords = [tag for tag, _ in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]
-            self.store.create_partition(
-                pid,
-                f"自动聚类 {idx + 1}",
-                f"K-Means 动态聚类生成（seed={int(seed)}，成员 {len(members)} 条）",
-                "auto_clusters",
-                keywords,
-                routable=True,
-                is_system=False,
-            )
+            name = f"自动聚类 {idx + 1}"
+            description = f"K-Means 动态聚类生成（seed={int(seed)}，成员 {len(members)} 条）"
+            if pid in existing_all:
+                self.store.update_partition(
+                    pid,
+                    {
+                        "name": name,
+                        "description": description,
+                        "keywords": keywords,
+                        "routable": True,
+                        "is_system": True,
+                    },
+                    scope=scope,
+                )
+            else:
+                self.store.create_partition(
+                    pid,
+                    name,
+                    description,
+                    "auto_clusters",
+                    keywords,
+                    routable=True,
+                    is_system=True,
+                    scope=scope,
+                )
             cluster["partition_id"] = pid
             new_partition_ids.append(pid)
+            cluster_partition_ids[idx] = pid
+        new_pid_set = set(new_partition_ids)
+        # 先重绑当前 (scope, project) 内可聚类记录的归属。
+        for cluster in clusters:
+            idx = cluster["index"]
+            members = cluster["record_ids"]
+            if not members:
+                continue
+            pid = cluster_partition_ids[idx]
             center = result["centroids"][idx]
             for mid in members:
                 sim = cosine_similarity(vectors[mid], center)
@@ -1399,6 +1460,50 @@ class MemoryManager:
                         }
                     ],
                 )
+        # 当前 (scope, project) 中未参与聚类的记录若因旧自动分区被删除/重建而失去归属，
+        # 保留其非自动分区链接，并在缺少主分区时回退到 inbox，避免从 partitions="all" 中消失。
+        project_records = self.store.list_records(scope, project, statuses=None)
+        removable_old = old_auto_ids - new_pid_set
+        for rec in project_records:
+            rid = rec["id"]
+            if rid in usable_ids:
+                continue
+            links = self.store.get_record_partitions(rid, scope)
+            if not links:
+                continue
+            had_old_auto = any(link["partition_id"] in removable_old for link in links)
+            if not had_old_auto:
+                continue
+            kept = [
+                {
+                    "partition_id": link["partition_id"],
+                    "role": link["role"],
+                    "similarity": link.get("similarity", 0.0),
+                    "spill_score": link.get("spill_score"),
+                    "residual_orthogonality": link.get("residual_orthogonality"),
+                }
+                for link in links
+                if link["partition_id"] not in removable_old
+            ]
+            if not any(item["role"] == "primary" for item in kept) and fallback_primary:
+                kept.insert(
+                    0,
+                    {
+                        "partition_id": fallback_primary,
+                        "role": "primary",
+                        "similarity": 0.0,
+                        "spill_score": None,
+                        "residual_orthogonality": None,
+                    },
+                )
+            self.store.replace_record_partitions(rid, kept)
+        # 清理不再使用的当前 scope 自动分区；仍被其它 project 记录引用的分区保留，
+        # 保证其它 project 的成员归属不被本次 recluster 破坏。
+        for old in existing_auto:
+            if old["id"] in new_pid_set:
+                continue
+            if self.store.count_partition_links(old["id"]) == 0:
+                self.store.delete_partition(old["id"], scope=scope)
         self.store.rebuild_partition_centers(scope, project)
         self.recompute_spills(scope, project)
         self.store.rebuild_partition_centers(scope, project)
@@ -1492,7 +1597,7 @@ class MemoryManager:
         qvec = list(vector) if vector is not None else self.encode(text)
         encode_ms = _ms_since(t_enc)
         t_route = time.perf_counter()
-        partitions = self.store.list_partitions()
+        partitions = self.store.list_partitions(scope)
         lexicon = build_lexicon(partitions)
         features = extract_query_features(text, lexicon)
         centers = self.store.get_partition_centers(scope, project)
@@ -1646,6 +1751,26 @@ class MemoryManager:
             parsed["tags"] = clean_list(tags, "tags")
         return parsed
 
+    def _cache_vector(self, record_id: str, vector: Sequence[float] | None) -> None:
+        """写入进程内向量缓存（FIFO 上限 2048）；仅缓存已通过 scope/project 校验的记录。"""
+        if not vector:
+            return
+        cached = self._vector_cache.get(record_id)
+        if cached is None and len(self._vector_cache) >= self._vector_cache_limit:
+            oldest = next(iter(self._vector_cache), None)
+            if oldest is not None:
+                self._vector_cache.pop(oldest, None)
+        self._vector_cache[record_id] = list(vector)
+
+    def _row_vector(self, record_id: str, embedding_blob: Any) -> list[float] | None:
+        vec = self._vector_cache.get(record_id)
+        if vec is not None:
+            return vec
+        vec = unpack_embedding(embedding_blob) if embedding_blob else None
+        if vec:
+            self._cache_vector(record_id, vec)
+        return vec
+
     def _search_impl(
         self,
         query: str | None,
@@ -1680,7 +1805,7 @@ class MemoryManager:
         qvec = list(vector) if vector is not None else self.encode(text)
         encode_ms = _ms_since(t_enc)
 
-        all_partitions = self.store.list_partitions()
+        all_partitions = self.store.list_partitions(scope)
         by_id = {p["id"]: p for p in all_partitions}
         lexicon = build_lexicon(all_partitions)
         features = extract_query_features(text, lexicon)
@@ -1722,53 +1847,65 @@ class MemoryManager:
                     raise ValidationError(f"分区不存在：{pid}", "partitions")
         route_ms = _ms_since(t_route)
 
-        # 3) 分区内向量召回 → 跨区合并 → record_id 去重
+        # 3) 召回：use_prefetch 命中未过期缓存时直接对缓存 ID 打分；否则走分区内向量召回。
         t_recall = time.perf_counter()
         merged: dict[str, dict[str, Any]] = {}
-        raw_links: dict[str, list[dict[str, Any]]] = {}
-        for pid in partition_ids:
-            rows = self.store.get_partition_candidates(pid, scope, project, statuses=("active",))
-            scored_rows: list[tuple[float, dict[str, Any], str]] = []
-            for row in rows:
-                rec = self.store._raw_record(row)
-                if not row.get("embedding"):
-                    continue
-                vec = unpack_embedding(row["embedding"])
-                if not vec:
-                    continue
-                sim = cosine_similarity(qvec, vec)
-                scored_rows.append((sim, rec, str(row.get("_rp_role") or "primary")))
-            scored_rows.sort(key=lambda item: (-item[0], item[1]["id"]))
-            for sim, rec, role in scored_rows[: self.config.per_partition_limit]:
-                rid = rec["id"]
-                if rid not in merged:
-                    merged[rid] = {"record": rec, "vector_score": sim, "matched_partitions": []}
-                elif sim > merged[rid]["vector_score"]:
-                    merged[rid]["vector_score"] = sim
-                merged[rid]["matched_partitions"].append({"partition_id": pid, "name": by_id[pid]["name"], "role": role})
-
         prefetch_hits = 0
         qh = query_hash(text) if text else ""
+        cached_ids: list[str] | None = None
         if use_prefetch and qh:
-            cached_ids = self.store.get_prefetch(scope, project, qh) or []
-            cached_set = [rid for rid in cached_ids if rid not in merged]
-            if cached_set:
-                cached_records = self.store.list_records(scope, project, statuses=("active",), ids=cached_set)
-                cached_vecs = self.store.get_embeddings([r["id"] for r in cached_records]) if cached_records else {}
-                link_map = self.store.get_primary_partition_map([r["id"] for r in cached_records])
-                for rec in cached_records:
-                    vec = cached_vecs.get(rec["id"])
+            cached_ids = self.store.get_prefetch(scope, project, qh)
+        if cached_ids is not None:
+            cached_records = self.store.list_records(
+                scope, project, statuses=("active",), ids=list(cached_ids)
+            )
+            order = {rid: idx for idx, rid in enumerate(cached_ids)}
+            cached_records.sort(key=lambda r: (order.get(r["id"], len(order)), r["id"]))
+            cached_vecs = (
+                self.store.get_embeddings([r["id"] for r in cached_records])
+                if cached_records
+                else {}
+            )
+            link_map = self.store.get_primary_partition_map([r["id"] for r in cached_records])
+            for rec in cached_records:
+                rid = rec["id"]
+                vec = self._vector_cache.get(rid)
+                if vec is None:
+                    vec = cached_vecs.get(rid)
+                    if vec:
+                        self._cache_vector(rid, vec)
+                if not vec:
+                    continue
+                merged[rid] = {
+                    "record": rec,
+                    "vector_score": cosine_similarity(qvec, vec),
+                    "matched_partitions": [
+                        {"partition_id": l["partition_id"], "name": l["name"], "role": l["role"]}
+                        for l in link_map.get(rid, [])
+                    ],
+                }
+                prefetch_hits += 1
+        else:
+            for pid in partition_ids:
+                rows = self.store.get_partition_candidates(pid, scope, project, statuses=("active",))
+                scored_rows: list[tuple[float, dict[str, Any], str]] = []
+                for row in rows:
+                    rec = self.store._raw_record(row)
+                    vec = self._row_vector(rec["id"], row.get("embedding"))
                     if not vec:
                         continue
-                    merged[rec["id"]] = {
-                        "record": rec,
-                        "vector_score": cosine_similarity(qvec, vec),
-                        "matched_partitions": [
-                            {"partition_id": l["partition_id"], "name": l["name"], "role": l["role"]}
-                            for l in link_map.get(rec["id"], [])
-                        ],
-                    }
-                    prefetch_hits += 1
+                    sim = cosine_similarity(qvec, vec)
+                    scored_rows.append((sim, rec, str(row.get("_rp_role") or "primary")))
+                scored_rows.sort(key=lambda item: (-item[0], item[1]["id"]))
+                for sim, rec, role in scored_rows[: self.config.per_partition_limit]:
+                    rid = rec["id"]
+                    if rid not in merged:
+                        merged[rid] = {"record": rec, "vector_score": sim, "matched_partitions": []}
+                    elif sim > merged[rid]["vector_score"]:
+                        merged[rid]["vector_score"] = sim
+                    merged[rid]["matched_partitions"].append(
+                        {"partition_id": pid, "name": by_id[pid]["name"], "role": role}
+                    )
 
         # 状态/元数据过滤（scope/project 已在 SQL 层强制过滤）
         def keep(rec: Mapping[str, Any]) -> bool:
@@ -2015,12 +2152,19 @@ class MemoryManager:
         used = preamble_tokens
         packed_ids: list[str] = []
         packed_tokens: list[str] = []
+        packed_rids: set[str] = set()
+        packed_token_set: set[str] = set()
         for rec in results:
             rid = str(rec.get("id") or "")
             if not rid:
                 continue
             token = self._seen_token(rec)
-            if rid in exclude or token in exclude:
+            if (
+                rid in exclude
+                or token in exclude
+                or rid in packed_rids
+                or token in packed_token_set
+            ):
                 continue
             if str(rec.get("status") or "active") != "active":
                 continue
@@ -2033,6 +2177,8 @@ class MemoryManager:
             used += cost
             packed_ids.append(rid)
             packed_tokens.append(token)
+            packed_rids.add(rid)
+            packed_token_set.add(token)
         self.last_packed_ids = packed_ids
         self._last_seen_ids = exclude
         if mark_seen and session_id and packed_tokens:
@@ -2133,6 +2279,7 @@ class MemoryManager:
                     "candidate_count": meta["candidate_count"],
                     "routed_partition_count": len(meta["routed_partitions"]),
                     "fallback_full_search": meta.get("fallback_full_search", False),
+                    "prefetch_hits": meta.get("prefetch_hits", 0),
                     "seen_count": len(seen),
                     "token_budget": budget,
                     "trace_id": self.current_trace_id,
@@ -2151,6 +2298,7 @@ class MemoryManager:
             "token_budget": budget,
             "seen_ids": seen,
             "candidate_count": meta["candidate_count"],
+            "prefetch_hits": meta.get("prefetch_hits", 0),
         }
 
     # ------------------------------------------------------------------
@@ -2200,9 +2348,7 @@ class MemoryManager:
         cache_info = self.store.put_prefetch(scope, project, qh, cache_ids, ttl)
         vectors = self.store.get_embeddings(chosen)
         for rid, vec in vectors.items():
-            self._vector_cache[rid] = vec
-            if len(self._vector_cache) > 2048:
-                self._vector_cache.pop(next(iter(self._vector_cache)))
+            self._cache_vector(rid, vec)
         if ids:
             self.store.log_access(
                 scope=scope,

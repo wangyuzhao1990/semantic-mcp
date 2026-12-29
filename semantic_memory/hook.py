@@ -632,12 +632,22 @@ def _handle_post_compact(payload: Mapping[str, Any], manager: MemoryManager, cfg
     scope = manager.config.scope
     project = manager.config.project
     pre_records = manager.store.list_records(scope, project, statuses=("active",), session_id=session_id or None)
-    pre_ids = [
-        r["id"]
+    pre_candidates = [
+        r
         for r in pre_records
         if str((r.get("metadata") or {}).get("hook")) == "PreCompact" and r["id"] != rec["id"]
     ]
-    for rid in pre_ids[-2:]:
+
+    def _ts_key(r: Mapping[str, Any]) -> tuple[str, str, str, str]:
+        created = str(r.get("created_at") or "")
+        updated = str(r.get("updated_at") or "")
+        # 取最新时间戳（created/updated 最大值），同时间戳按 created_at、id 确定性 tiebreak。
+        latest = max(created, updated)
+        return (latest, created, updated, str(r.get("id") or ""))
+
+    pre_candidates.sort(key=_ts_key)
+    for r in pre_candidates[-2:]:
+        rid = r["id"]
         if manager.store.add_link(rec["id"], rid, "compacts"):
             linked.append(rid)
     meta = {

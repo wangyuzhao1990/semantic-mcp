@@ -205,3 +205,91 @@ def test_recluster_is_stable_across_managers_and_insertion_orders(tmp_path):
             assert applied["partition_ids"] == ["auto_cluster_1", "auto_cluster_2"]
         finally:
             mgr.close()
+
+
+def test_recluster_isolates_scope_and_project_membership(manager: MemoryManager):
+    scope = manager.config.scope
+    proj_a = [
+        manager.store_memory(
+            title=t, content=c, validation="verified", project="proj-a"
+        )
+        for t, c in [
+            ("KV Cache 显存 前缀缓存", "KV Cache 与 Prefix Caching 共享前缀，命中率下降。"),
+            ("KV Cache 驱逐 策略", "KV Cache block 驱逐导致 TTFT 增长。"),
+            ("PostgreSQL 表结构 索引", "PostgreSQL 数据库表结构与 pgvector 索引设计。"),
+            ("React 前端 组件 缓存", "React 前端构建缓存与浏览器缓存策略。"),
+        ]
+    ]
+    proj_b = [
+        manager.store_memory(
+            title=t, content=c, validation="verified", project="proj-b"
+        )
+        for t, c in [
+            ("KV Cache 容量 规划", "KV Cache 显存容量规划与 prefix caching 命中率。"),
+            ("请求调度 排队 时延", "continuous batching 与 max_num_seqs 排队时延。"),
+            ("数据库 事务 隔离", "PostgreSQL 事务隔离级别与索引。"),
+            ("前端 构建 缓存", "Vite 前端构建缓存与浏览器缓存。"),
+        ]
+    ]
+    # 先重聚类 proj-b，再重聚类 proj-a（k 更小），proj-b 的链接与可检索性不得受影响
+    res_b = manager.recluster(k=2, project="proj-b", seed=0)
+    links_b_before = {
+        r["id"]: sorted(
+            (l["partition_id"], l["role"])
+            for l in manager.store.get_record_partitions(r["id"], scope)
+        )
+        for r in proj_b
+    }
+    res_a = manager.recluster(k=1, project="proj-a", seed=0)
+    assert res_a["partition_ids"] == ["auto_cluster_1"]
+    # 旧 auto 分区若仍被 proj-b 引用则保留，不能被 proj-a 的 recluster 删除
+    for pid in res_b["partition_ids"]:
+        assert manager.store.get_partition(pid, scope) is not None
+    links_b_after = {
+        r["id"]: sorted(
+            (l["partition_id"], l["role"])
+            for l in manager.store.get_record_partitions(r["id"], scope)
+        )
+        for r in proj_b
+    }
+    assert links_b_after == links_b_before
+    # proj-b 记录在 partitions="all" 与自身分区下仍可检索
+    all_b = manager.search("KV Cache 数据库 请求调度 前端", partitions="all", project="proj-b", top_k=10)
+    assert {r["id"] for r in all_b} == {r["id"] for r in proj_b}
+    for pid in {p for links in links_b_before.values() for p, _ in links}:
+        if not pid.startswith("auto_cluster_"):
+            continue
+        expected = {
+            rid for rid, links in links_b_before.items() if any(p == pid for p, _ in links)
+        }
+        got = manager.search("缓存 显存 数据库 调度", partition=pid, project="proj-b", top_k=10)
+        assert {r["id"] for r in got} == expected
+    # proj-a 记录全部重新归属单一主分区且可检索
+    assert {r["id"] for r in proj_a} <= {
+        r["id"]
+        for r in manager.search("KV Cache 数据库 前端", partitions="all", project="proj-a", top_k=10)
+    }
+    # 分区归属当前 scope
+    for pid in res_a["partition_ids"] + res_b["partition_ids"]:
+        assert manager.store.get_partition(pid)["scope"] == scope
+
+
+def test_recluster_reassigns_records_that_lose_old_auto_partition(manager: MemoryManager):
+    records = _seed_four(manager)
+    applied = manager.recluster(k=3, apply=True, seed=0)
+    assert "auto_cluster_3" in applied["partition_ids"]
+    target = records[0]["id"]
+    manager.store.replace_record_partitions(
+        target, [{"partition_id": "auto_cluster_3", "role": "primary", "similarity": 0.5}]
+    )
+    # 模拟无向量记录（不参与聚类）：其旧自动分区在下次 recluster 后不再存在
+    manager.store.conn.execute("UPDATE memories SET embedding=NULL WHERE id=?", (target,))
+    manager.store.conn.commit()
+    applied2 = manager.recluster(k=1, apply=True, seed=0)
+    assert applied2["partition_ids"] == ["auto_cluster_1"]
+    assert manager.store.get_partition("auto_cluster_3") is None
+    links = manager.store.get_record_partitions(target, manager.config.scope)
+    assert links and links[0]["role"] == "primary"
+    assert links[0]["partition_id"] == "inbox"
+    candidates = manager.store.get_partition_candidates("inbox", manager.config.scope, manager.config.project)
+    assert target in {row["id"] for row in candidates}

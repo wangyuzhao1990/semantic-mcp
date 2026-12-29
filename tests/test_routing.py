@@ -98,16 +98,18 @@ def test_explicit_partition_and_all_partitions(manager: MemoryManager):
 
 
 def test_partition_version_increments_on_rename(manager: MemoryManager):
-    before = manager.store.get_partition("request_scheduling")
-    assert before["version"] == 1
-    updated = manager.rename_partition("request_scheduling", description="请求排队与批处理（更新）")
-    assert updated["version"] == 2
-    assert manager.store.get_partition("request_scheduling")["version"] == 2
+    # 创建 scope 自有分区并验证 version 随 rename/update 递增
     created = manager.create_partition("临时实验分区", partition_id="temp_exp", description="test", keywords=["临时实验"])
     assert created["version"] == 1
+    updated = manager.rename_partition("temp_exp", description="请求排队与批处理（更新）")
+    assert updated["version"] == 2
+    assert manager.store.get_partition("temp_exp")["version"] == 2
     # 冲突检测基于版本号递增，不依赖时间戳
-    again = manager.store.update_partition("temp_exp", {"description": "changed"})
-    assert again["version"] == 2
+    again = manager.store.update_partition("temp_exp", {"description": "changed"}, scope=manager.config.scope)
+    assert again["version"] == 3
+    # 全局系统模板分区（scope='*'）对 scoped API 只读，避免跨 scope 修改共享模板
+    with pytest.raises(ValidationError):
+        manager.rename_partition("request_scheduling", description="不应修改全局模板")
 
 
 def test_low_confidence_route_falls_back_to_full_store(tmp_path: Path):

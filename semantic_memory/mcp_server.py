@@ -118,7 +118,6 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "scope": _SCOPE,
                 "include_versions": {"type": "boolean", "default": False, "description": "是否返回历史版本快照"},
             },
-            required=["id"],
         ),
     },
     "memory_store": {
@@ -173,7 +172,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "partition_id": {"type": "string", "description": "目标分区 ID（rename/delete/assign 用）"},
                 "name": {"type": "string", "description": "分区名称（create/rename）"},
                 "description": {"type": "string"},
-                "parent_id": {"type": "string", "description": "父分区 ID；rename 时传 null 表示提升为顶级分区"},
+                "parent_id": {"type": ["string", "null"], "description": "父分区 ID；rename 时传 null 表示提升为顶级分区"},
                 "keywords": _STR_LIST,
                 "routable": {"type": "boolean", "description": "该分区是否参与路由（父级聚合分区通常为 false）"},
                 "reassign_to": {"type": "string", "default": "inbox", "description": "delete 时成员的迁移目标分区"},
@@ -198,7 +197,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "scope": _SCOPE,
                 "project": _PROJECT,
                 "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回的分区数，缺省 route_top_k=3"},
-                "threshold": {"type": "number", "minimum": 0, "description": "最低路由得分，缺省 0.10"},
+                "threshold": {"type": "number", "minimum": 0, "maximum": 2, "description": "最低路由得分，缺省 0.10"},
             },
             required=["query"],
         ),
@@ -212,7 +211,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": _obj(
             {
                 "id": {"type": "string", "description": "要更新的记录 ID"},
-                "changes": {"type": "object", "description": "要修改的字段（title/content/summary/kind/validation/status/tags/entities/files/version_range/error_codes/source/confidence/metadata）"},
+                "changes": {"type": "object", "description": "要修改的字段（title/content/summary/kind/validation/status/tags/entities/files/version_range/error_codes/source/confidence/metadata/session_id/task_id）"},
                 "fields": {"type": "object", "description": "changes 的别名"},
                 "reason": {"type": "string", "description": "变更原因，写入版本历史"},
                 "supersede": {"type": "boolean", "default": False, "description": "是否新建替换记录而非原地更新"},
@@ -319,6 +318,72 @@ def _error_payload(code: str, message: str, field: str | None = None, extra: Map
     if extra:
         err.update(extra)
     return {"error": err}
+
+
+def _schema_type_ok(value: Any, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and value.is_integer()
+    if expected == "number":
+        return not isinstance(value, bool) and isinstance(value, (int, float))
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, Mapping)
+    return True
+
+
+def _validate_schema(schema: Mapping[str, Any], value: Any, field: str | None) -> None:
+    """服务端 JSON Schema 子集校验（type/required/additionalProperties/enum/范围/长度/数组项/oneOf）。"""
+    label = field or "arguments"
+    if "oneOf" in schema:
+        last_error: ValidationError | None = None
+        for option in schema["oneOf"]:
+            try:
+                _validate_schema(option, value, field)
+                return
+            except ValidationError as exc:
+                last_error = exc
+        raise ValidationError(f"参数 {label} 不符合允许的类型", field) from last_error
+    expected = schema.get("type")
+    if expected is not None:
+        allowed = expected if isinstance(expected, list) else [expected]
+        if not any(_schema_type_ok(value, t) for t in allowed):
+            raise ValidationError(f"参数 {label} 类型无效", field)
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValidationError(f"参数 {label} 取值不在允许范围：{value}", field)
+    if isinstance(value, str) and "maxLength" in schema and len(value) > int(schema["maxLength"]):
+        raise ValidationError(f"参数 {label} 超过最大长度 {schema['maxLength']}", field)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and float(value) < float(schema["minimum"]):
+            raise ValidationError(f"参数 {label} 不能小于 {schema['minimum']}", field)
+        if "maximum" in schema and float(value) > float(schema["maximum"]):
+            raise ValidationError(f"参数 {label} 不能大于 {schema['maximum']}", field)
+    if isinstance(value, Mapping):
+        props = schema.get("properties")
+        if isinstance(props, Mapping):
+            for req in schema.get("required", []) or []:
+                if req not in value or value.get(req) is None:
+                    raise ValidationError(f"缺少必填参数：{req}", req)
+            if schema.get("additionalProperties") is False:
+                for key in value:
+                    if key not in props:
+                        raise ValidationError(f"不支持的参数：{key}", str(key))
+            for key, sub in props.items():
+                if key in value:
+                    _validate_schema(sub, value[key], str(key))
+    if isinstance(value, list) and isinstance(schema.get("items"), Mapping):
+        for idx, item in enumerate(value):
+            _validate_schema(schema["items"], item, field)
 
 
 def _slim_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -511,6 +576,7 @@ class MCPServer:
         manager.current_trace_id = trace_id
         handler = self._handlers[name]
         try:
+            _validate_schema(TOOL_DEFINITIONS[name]["inputSchema"], arguments, None)
             payload = handler(arguments)
         except NotFoundError as exc:
             return _tool_result(_error_payload("NOT_FOUND", str(exc), field=exc.field, extra={"trace_id": trace_id}), is_error=True)
@@ -806,6 +872,8 @@ class MCPServer:
             scope=manager.resolve_scope(self._s(arguments, "scope")),
             actor="mcp",
         )
+        if not result.get("deleted") and not result.get("cleanup_resumed"):
+            raise NotFoundError(f"记录不存在或不在当前 scope：{record_id}", "id")
         return result
 
     def _tool_consolidate(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -876,6 +944,10 @@ class MCPServer:
                 self._write(stdout, response)
                 continue
             if isinstance(message, list):
+                if not message:
+                    # 空批量是无效请求，必须返回单条 -32600 错误对象。
+                    self._write(stdout, self._err(None, -32600, "Invalid Request: 空批量请求"))
+                    continue
                 # JSON-RPC 批量请求：逐条处理，过滤掉通知。
                 responses = []
                 for item in message:

@@ -301,7 +301,8 @@ def test_readwrite_profile_full_lifecycle(make_config):
         # 参数/字段校验
         res_bad, bad = _call(server, "memory_store", {"title": "缺正文"}, 25)
         assert res_bad["isError"] is True and bad["error"]["code"] == "VALIDATION_ERROR" and bad["error"]["field"] == "content"
-        res_bad2, bad2 = _call(server, "memory_update", {"id": rid, "changes": {"scope": "evil"}}, 26)
+        survivor_id = dup_id if canonical_id == rid else rid
+        res_bad2, bad2 = _call(server, "memory_update", {"id": survivor_id, "changes": {"scope": "evil"}}, 26)
         assert res_bad2["isError"] is True and bad2["error"]["code"] == "VALIDATION_ERROR"
     finally:
         server.close()
@@ -491,3 +492,97 @@ def test_stdio_subprocess_readwrite_end_to_end(home: Path, proc_env):
         assert check.store.get_tombstone(rid)["cleanup_status"] == "done"
     finally:
         check.close()
+
+
+def test_empty_jsonrpc_batch_returns_invalid_request(make_config):
+    import io
+
+    server = MCPServer(make_config(mcp_profile="readonly"))
+    stdout = io.StringIO()
+    server.serve(io.StringIO("[]\n"), stdout)
+    lines = [line for line in stdout.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 1
+    response = json.loads(lines[0])
+    assert response["jsonrpc"] == "2.0"
+    assert response["id"] is None
+    assert response["error"]["code"] == -32600
+
+
+def test_server_side_schema_validation_rejects_unknown_and_out_of_range_arguments(make_config):
+    server = MCPServer(make_config(mcp_profile="readwrite"))
+    try:
+        _, stored = _call(
+            server,
+            "memory_store",
+            {"title": "Schema 校验", "content": "用于 schema 校验的已验证事实。", "validation": "verified"},
+            1,
+        )
+        assert stored["record_id"]
+        bad_cases = [
+            ("memory_search", {"query": "x", "unknown_arg": 1}, "unknown_arg"),
+            ("memory_search", {"query": "x", "threshold": 3}, "threshold"),
+            ("memory_search", {"query": "x", "top_k": 0}, "top_k"),
+            ("memory_store", {"title": "t", "content": "c", "confidence": 2}, "confidence"),
+            ("memory_route", {"query": "x", "threshold": 9}, "threshold"),
+            ("memory_prefetch", {"query": "x", "ttl_seconds": 0}, "ttl_seconds"),
+            ("memory_partition", {"action": "list", "bogus": True}, "bogus"),
+            ("memory_update", {"id": stored["record_id"], "changes": {"title": "x"}, "extra": 1}, "extra"),
+        ]
+        for idx, (tool, args, field) in enumerate(bad_cases, start=10):
+            result, payload = _call(server, tool, args, idx)
+            assert result["isError"] is True, (tool, args)
+            assert payload["error"]["code"] == "VALIDATION_ERROR", (tool, args, payload)
+            assert payload["error"]["field"] == field, (tool, args, payload)
+        # 合法边界值仍可调用
+        result, payload = _call(server, "memory_search", {"query": "Schema 校验", "threshold": 2, "top_k": 50}, 30)
+        assert result["isError"] is False and "truncated" in payload
+    finally:
+        server.close()
+
+
+def test_mcp_missing_or_cross_scope_update_forget_assign_return_not_found(home, make_config):
+    from semantic_memory.config import Config
+
+    cfg_a = Config(home=home, scope="team-a", project="proj-a", allowed_scopes=("team-a", "team-b"), mcp_profile="readwrite")
+    cfg_b = Config(home=home, scope="team-b", project="proj-a", allowed_scopes=("team-a", "team-b"), mcp_profile="readwrite")
+    seed_a = MemoryManager(cfg_a)
+    seed_b = MemoryManager(cfg_b)
+    try:
+        rec_a = seed_a.store_memory(title="团队 A 记录", content="KV Cache team-a 记录。", validation="verified")
+        rec_b = seed_b.store_memory(title="团队 B 记录", content="KV Cache team-b 记录。", validation="verified")
+        seed_b.create_partition("B 私有分区", partition_id="b_private", keywords=["b"])
+    finally:
+        seed_a.close()
+        seed_b.close()
+
+    server = MCPServer(cfg_a)
+    try:
+        for idx, (tool, args, field) in enumerate(
+            [
+                ("memory_update", {"id": "mem_missing", "changes": {"title": "x"}}, "id"),
+                ("memory_forget", {"id": "mem_missing"}, "id"),
+                ("memory_update", {"id": rec_b["id"], "changes": {"title": "越权"}}, "id"),
+                ("memory_forget", {"id": rec_b["id"]}, "id"),
+                ("memory_partition", {"action": "assign", "record_id": rec_b["id"], "partition_id": "inbox"}, "id"),
+                ("memory_partition", {"action": "assign", "record_id": rec_a["id"], "partition_id": "b_private"}, "partition_id"),
+                ("memory_partition", {"action": "rename", "partition_id": "b_private", "name": "越权改名"}, "partition_id"),
+                ("memory_partition", {"action": "delete", "partition_id": "b_private"}, "partition_id"),
+            ],
+            start=1,
+        ):
+            result, payload = _call(server, tool, args, idx)
+            assert result["isError"] is True, (tool, args, payload)
+            assert payload["error"]["code"] == "NOT_FOUND", (tool, args, payload)
+            assert payload["error"]["field"] == field, (tool, args, payload)
+    finally:
+        server.close()
+    # 越权操作未改动 team-b 数据/分区
+    check_b = MemoryManager(cfg_b)
+    try:
+        still = check_b.get_record(rec_b["id"])
+        assert still is not None and still["title"] == "团队 B 记录"
+        part = check_b.store.get_partition("b_private", "team-b")
+        assert part is not None and part["name"] == "B 私有分区"
+        assert check_b.store.get_partition("b_private", "team-a") is None
+    finally:
+        check_b.close()

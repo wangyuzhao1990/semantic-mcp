@@ -568,3 +568,48 @@ def test_end_to_end_hook_inject_mcp_search_stop_writeback_next_turn_recall(home:
     assert "max_num_seqs=512" not in raw_log
     assert seed["content"] not in raw_log
     assert prompt not in raw_log
+
+
+def test_post_compact_links_most_recent_pre_compact_by_timestamp(home: Path, cfg: Config, manager: MemoryManager):
+    for idx, summary in enumerate(
+        [
+            "第一次压缩前摘要：KV Cache 命中率下降。",
+            "第二次压缩前摘要：Prefix Caching 根因定位。",
+            "第三次压缩前摘要：max_num_seqs 调整结论。",
+        ],
+        start=1,
+    ):
+        execute_hook("PreCompact", {"session_id": "sess-ts", "summary": summary, "turn_id": f"t{idx}"}, cfg)
+    pre_records = [
+        r
+        for r in manager.store.list_records("test-scope", "test-project", kinds=("working",), session_id="sess-ts")
+        if (r.get("metadata") or {}).get("hook") == "PreCompact"
+    ]
+    assert len(pre_records) == 3
+    ordered = sorted(pre_records, key=lambda r: r["id"])
+    # 让 ID 最小者时间最新、ID 最大者最旧，与旧实现的 UUID 排序相反
+    timestamps = {
+        ordered[0]["id"]: ("2030-01-03T00:00:00.000Z", "2030-01-03T00:00:00.000Z"),
+        ordered[1]["id"]: ("2030-01-02T00:00:00.000Z", "2030-01-02T00:00:00.000Z"),
+        ordered[2]["id"]: ("2030-01-01T00:00:00.000Z", "2030-01-01T00:00:00.000Z"),
+    }
+    for rid, (created, updated) in timestamps.items():
+        manager.store.conn.execute(
+            "UPDATE memories SET created_at=?, updated_at=? WHERE id=?", (created, updated, rid)
+        )
+    manager.store.conn.commit()
+    execute_hook(
+        "PostCompact",
+        {"session_id": "sess-ts", "summary": "压缩后摘要：保留最新两次压缩前的结论。", "turn_id": "t4"},
+        cfg,
+    )
+    post_records = [
+        r
+        for r in manager.store.list_records("test-scope", "test-project", kinds=("working",), session_id="sess-ts")
+        if (r.get("metadata") or {}).get("hook") == "PostCompact"
+    ]
+    assert len(post_records) == 1
+    post = manager.get_record(post_records[0]["id"])
+    compacts = {l["to_record_id"] for l in post["links"] if l["relation"] == "compacts"}
+    assert compacts == {ordered[0]["id"], ordered[1]["id"]}
+    assert ordered[2]["id"] not in compacts

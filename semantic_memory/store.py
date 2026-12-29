@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .partitions import build_partition_profile, default_partition_templates, mean_vector
+from .security import ValidationError
 
 
 def utc_now() -> str:
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 CREATE TABLE IF NOT EXISTS partitions (
     id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT '*',
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     parent_id TEXT REFERENCES partitions(id) ON DELETE SET NULL,
@@ -292,9 +294,15 @@ class StoreError(RuntimeError):
 class MemoryStore:
     """SQLite 存储封装。同一实例可跨线程复用（内部加锁串行化）。"""
 
-    def __init__(self, db_path: str | Path, seed_default_partitions: bool = True) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        seed_default_partitions: bool = True,
+        default_scope: str | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.default_scope = default_scope
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self.conn.row_factory = sqlite3.Row
@@ -304,10 +312,16 @@ class MemoryStore:
             self.conn.execute("PRAGMA busy_timeout=5000")
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
-            # 轻量迁移：为旧库补齐 partitions.version 列（新建库由 SCHEMA 直接带列）。
+            # 轻量迁移：为旧库补齐 partitions.version / partitions.scope 列（新建库由 SCHEMA 直接带列）。
             cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(partitions)").fetchall()}
             if "version" not in cols:
                 self.conn.execute("ALTER TABLE partitions ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+            if "scope" not in cols:
+                self.conn.execute("ALTER TABLE partitions ADD COLUMN scope TEXT NOT NULL DEFAULT '*'")
+                # 旧库没有 scope 归属：内置系统模板（含 auto_clusters 父分区）视为全局 '*'，
+                # 既有用户自定义分区（如旧版 auto_cluster_* 叶子）归默认 scope（缺省 'default'）。
+                legacy_scope = self.default_scope or "default"
+                self.conn.execute("UPDATE partitions SET scope=? WHERE is_system=0", (legacy_scope,))
             self.conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('index_version', ?)", (INDEX_VERSION,)
             )
@@ -366,9 +380,10 @@ class MemoryStore:
                 return
             now = utc_now()
             for item in default_partition_templates():
+                # 默认 21 个模板为全局系统分区（scope='*'），所有 scope 共享只读定义。
                 self.conn.execute(
-                    """INSERT OR IGNORE INTO partitions(id, name, description, parent_id, keywords, routable, is_system, created_at, updated_at)
-                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT OR IGNORE INTO partitions(id, scope, name, description, parent_id, keywords, routable, is_system, created_at, updated_at)
+                       VALUES(?, '*', ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         item["id"],
                         item["name"],
@@ -384,8 +399,10 @@ class MemoryStore:
             self.conn.commit()
 
     def _partition_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "id": row["id"],
+            "scope": row["scope"] if "scope" in keys and row["scope"] is not None else "*",
             "name": row["name"],
             "description": row["description"],
             "parent_id": row["parent_id"],
@@ -397,14 +414,31 @@ class MemoryStore:
             "updated_at": row["updated_at"],
         }
 
-    def list_partitions(self) -> list[dict[str, Any]]:
+    def list_partitions(self, scope: str | None = None, include_global: bool = True) -> list[dict[str, Any]]:
+        """列出分区。未传 scope 返回全部（内部/运维）；传 scope 仅返回该 scope 拥有及全局（'*'）分区。"""
         with self._lock:
-            rows = self.conn.execute("SELECT * FROM partitions ORDER BY id").fetchall()
+            if scope is None:
+                rows = self.conn.execute("SELECT * FROM partitions ORDER BY id").fetchall()
+            elif include_global:
+                rows = self.conn.execute(
+                    "SELECT * FROM partitions WHERE scope=? OR scope='*' ORDER BY id", (scope,)
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM partitions WHERE scope=? ORDER BY id", (scope,)
+                ).fetchall()
         return [self._partition_row(row) for row in rows]
 
-    def get_partition(self, partition_id: str) -> dict[str, Any] | None:
+    def get_partition(self, partition_id: str, scope: str | None = None) -> dict[str, Any] | None:
+        """按 ID 取分区；传 scope 时仅在该 scope 可见（自身或全局 '*'）范围内查找。"""
         with self._lock:
-            row = self.conn.execute("SELECT * FROM partitions WHERE id=?", (partition_id,)).fetchone()
+            if scope is None:
+                row = self.conn.execute("SELECT * FROM partitions WHERE id=?", (partition_id,)).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM partitions WHERE id=? AND (scope=? OR scope='*')",
+                    (partition_id, scope),
+                ).fetchone()
         return self._partition_row(row) if row else None
 
     def create_partition(
@@ -416,13 +450,15 @@ class MemoryStore:
         keywords: Sequence[str] = (),
         routable: bool = True,
         is_system: bool = False,
+        scope: str = "*",
     ) -> dict[str, Any]:
         now = utc_now()
         self._execute(
-            """INSERT INTO partitions(id, name, description, parent_id, keywords, routable, is_system, created_at, updated_at)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO partitions(id, scope, name, description, parent_id, keywords, routable, is_system, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 partition_id,
+                scope,
                 name,
                 description,
                 parent_id,
@@ -437,8 +473,13 @@ class MemoryStore:
         assert part is not None
         return part
 
-    def update_partition(self, partition_id: str, fields: Mapping[str, Any]) -> dict[str, Any] | None:
-        allowed = {"name", "description", "parent_id", "keywords", "routable"}
+    def update_partition(
+        self,
+        partition_id: str,
+        fields: Mapping[str, Any],
+        scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        allowed = {"name", "description", "parent_id", "keywords", "routable", "is_system"}
         sets: list[str] = []
         params: list[Any] = []
         for key, value in fields.items():
@@ -446,22 +487,36 @@ class MemoryStore:
                 continue
             if key == "keywords":
                 value = _json_dump(list(value))
-            elif key == "routable":
+            elif key in ("routable", "is_system"):
                 value = 1 if value else 0
             sets.append(f"{key}=?")
             params.append(value)
         if not sets:
-            return self.get_partition(partition_id)
+            return self.get_partition(partition_id, scope)
         # 分区结构/语义变更时递增版本号，便于路由与缓存回滚定位。
         sets.append("version=version+1")
         sets.append("updated_at=?")
         params.append(utc_now())
+        where = "id=?"
         params.append(partition_id)
-        self._execute(f"UPDATE partitions SET {', '.join(sets)} WHERE id=?", params)
-        return self.get_partition(partition_id)
+        if scope is not None:
+            where += " AND scope=?"
+            params.append(scope)
+        self._execute(f"UPDATE partitions SET {', '.join(sets)} WHERE {where}", params)
+        return self.get_partition(partition_id, scope)
 
-    def delete_partition(self, partition_id: str) -> None:
-        self._execute("DELETE FROM partitions WHERE id=?", (partition_id,))
+    def delete_partition(self, partition_id: str, scope: str | None = None) -> None:
+        if scope is None:
+            self._execute("DELETE FROM partitions WHERE id=?", (partition_id,))
+            return
+        self._execute("DELETE FROM partitions WHERE id=? AND scope=?", (partition_id, scope))
+
+    def count_partition_links(self, partition_id: str) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM record_partitions WHERE partition_id=?", (partition_id,)
+            ).fetchone()
+        return int(row["c"]) if row else 0
 
     def get_partition_centers(self, scope: str, project: str) -> dict[str, list[float]]:
         with self._lock:
@@ -536,7 +591,7 @@ class MemoryStore:
 
     def get_partition_profiles(self, scope: str, project: str) -> dict[str, dict[str, Any]]:
         """按 scope/project 聚合各分区的成员元数据（标签、实体、文件、错误码）。"""
-        partitions = self.list_partitions()
+        partitions = self.list_partitions(scope)
         with self._lock:
             rows = self.conn.execute(
                 """SELECT rp.partition_id AS partition_id, m.tags AS tags, m.entities AS entities,
@@ -897,6 +952,8 @@ class MemoryStore:
                 "embedding_model": merged.get("embedding_model", ""),
                 "token_estimate": int(merged.get("token_estimate", 0)),
                 "version": merged["version"],
+                "session_id": merged.get("session_id", ""),
+                "task_id": merged.get("task_id", ""),
                 "metadata": _json_dump(merged.get("metadata", {})),
                 "updated_at": now,
             }
@@ -935,6 +992,9 @@ class MemoryStore:
                 params.append(scope)
             row = self.conn.execute(sql, params).fetchone()
             if not row:
+                # 断点续删等场景：记录已被删除时仍清理指向它的幂等键映射。
+                self.conn.execute("DELETE FROM idempotency_keys WHERE memory_id=?", (record_id,))
+                self.conn.commit()
                 return None
             info = dict(row)
             try:
@@ -944,6 +1004,7 @@ class MemoryStore:
                 )
                 self.conn.execute("DELETE FROM memory_versions WHERE memory_id=?", (record_id,))
                 self.conn.execute("DELETE FROM memory_sources WHERE memory_id=?", (record_id,))
+                self.conn.execute("DELETE FROM idempotency_keys WHERE memory_id=?", (record_id,))
                 self.conn.execute("DELETE FROM memories WHERE id=?", (record_id,))
                 self.conn.commit()
             except Exception:
@@ -1047,6 +1108,19 @@ class MemoryStore:
         now = utc_now()
         with self._lock:
             try:
+                rec = self.conn.execute("SELECT scope FROM memories WHERE id=?", (record_id,)).fetchone()
+                rec_scope = rec["scope"] if rec else None
+                if rec_scope is not None:
+                    for item in assignments:
+                        part = self.conn.execute(
+                            "SELECT scope FROM partitions WHERE id=?", (item["partition_id"],)
+                        ).fetchone()
+                        if not part:
+                            raise ValidationError(f"分区不存在：{item['partition_id']}", "partition_id")
+                        if part["scope"] not in ("*", rec_scope):
+                            raise ValidationError(
+                                f"分区不属于记录 scope：{item['partition_id']}", "partition_id"
+                            )
                 self.conn.execute("DELETE FROM record_partitions WHERE record_id=?", (record_id,))
                 for item in assignments:
                     self.conn.execute(
@@ -1182,13 +1256,18 @@ class MemoryStore:
             self.conn.commit()
         return True
 
-    def reassign_partition_links(self, partition_id: str, target_id: str) -> int:
-        """删除分区前，把它承载的所有主/副归属迁移到 target_id（保留主/副角色）。"""
+    def reassign_partition_links(self, partition_id: str, target_id: str, scope: str | None = None) -> int:
+        """删除分区前，把该分区承载的归属迁移到 target_id（保留主/副角色）；可按 scope 限定记录。"""
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT record_id, role, similarity, spill_score, residual_orthogonality FROM record_partitions WHERE partition_id=?",
-                (partition_id,),
-            ).fetchall()
+            sql = """SELECT rp.record_id AS record_id, rp.role AS role, rp.similarity AS similarity,
+                            rp.spill_score AS spill_score, rp.residual_orthogonality AS residual_orthogonality
+                     FROM record_partitions rp JOIN memories m ON m.id=rp.record_id
+                     WHERE rp.partition_id=?"""
+            params: list[Any] = [partition_id]
+            if scope is not None:
+                sql += " AND m.scope=?"
+                params.append(scope)
+            rows = self.conn.execute(sql, params).fetchall()
             try:
                 for row in rows:
                     self.conn.execute(

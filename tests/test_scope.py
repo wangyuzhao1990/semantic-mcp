@@ -158,3 +158,136 @@ def test_seen_state_is_isolated_by_scope(home: Path):
     finally:
         a.close()
         b.close()
+
+
+def test_partition_scope_ownership_blocks_cross_scope_access(home: Path):
+    a = _open(home, "team-a")
+    b = _open(home, "team-b")
+    try:
+        part_a = a.create_partition("A 分区", partition_id="a_exp", keywords=["a"])
+        part_b = b.create_partition("B 分区", partition_id="b_exp", keywords=["b"])
+        assert part_a["scope"] == "team-a" and part_b["scope"] == "team-b"
+        assert part_a["id"] not in {p["id"] for p in b.list_partitions()}
+        assert part_b["id"] not in {p["id"] for p in a.list_partitions()}
+        # 全局默认模板对两个 scope 可见，但不属于任何单一 scope
+        assert "kv_cache" in {p["id"] for p in a.list_partitions()}
+        assert "kv_cache" in {p["id"] for p in b.list_partitions()}
+
+        rec_a = a.store_memory(title="A 记录", content="KV Cache team-a 记录。", validation="verified", partition="a_exp")
+        rec_b = b.store_memory(title="B 记录", content="KV Cache team-b 记录。", validation="verified", partition="b_exp")
+        links_b_before = b.store.get_record_partitions(rec_b["id"], "team-b")
+
+        # 跨 scope 的 rename / delete / assign / 指定父分区均拒绝且不触碰 B
+        with pytest.raises(ValidationError):
+            a.rename_partition("b_exp", name="越权改名")
+        with pytest.raises(ValidationError):
+            a.delete_partition("b_exp")
+        with pytest.raises(ValidationError):
+            a.create_partition("挂到 B 下", partition_id="a_child", parent_id="b_exp")
+        with pytest.raises(ValidationError):
+            a.assign_record(rec_b["id"], "inbox")
+        with pytest.raises(ValidationError):
+            a.assign_record(rec_a["id"], "b_exp")
+        with pytest.raises(ValidationError):
+            a.search("KV Cache", partition="b_exp")
+        with pytest.raises(ValidationError):
+            a.store.replace_record_partitions(
+                rec_a["id"], [{"partition_id": "b_exp", "role": "primary", "similarity": 0.5}]
+            )
+        with pytest.raises(ValidationError):
+            a.store.replace_record_partitions(
+                rec_b["id"], [{"partition_id": "a_exp", "role": "primary", "similarity": 0.5}]
+            )
+        # B 的分区与记录链接保持不变
+        assert b.store.get_partition("b_exp", "team-b")["name"] == "B 分区"
+        assert b.store.get_record_partitions(rec_b["id"], "team-b") == links_b_before
+        # 各 scope 的 partitions="all" 只包含自身可见分区与自身记录
+        res_a = a.search("KV Cache", partitions="all", top_k=10)
+        assert {r["id"] for r in res_a} == {rec_a["id"]}
+        res_b = b.search("KV Cache", partitions="all", top_k=10)
+        assert {r["id"] for r in res_b} == {rec_b["id"]}
+        # 删除本 scope 分区只迁移本 scope 记录
+        a.delete_partition("a_exp", reassign_to="inbox")
+        assert a.store.get_partition("a_exp", "team-a") is None
+        assert b.store.get_partition("b_exp", "team-b") is not None
+        assert b.store.get_record_partitions(rec_b["id"], "team-b") == links_b_before
+    finally:
+        a.close()
+        b.close()
+
+
+def test_recluster_is_isolated_across_scopes(home: Path):
+    a = _open(home, "team-a")
+    b = _open(home, "team-b")
+    try:
+        topics = [
+            ("KV Cache 显存 前缀缓存", "KV Cache 与 Prefix Caching 共享前缀，命中率下降。"),
+            ("KV Cache 驱逐 策略", "KV Cache block 驱逐导致 TTFT 增长。"),
+            ("PostgreSQL 表结构 索引", "PostgreSQL 数据库表结构与 pgvector 索引设计。"),
+            ("React 前端 组件 缓存", "React 前端构建缓存与浏览器缓存策略。"),
+        ]
+        recs_a = [a.store_memory(title=t, content=c, validation="verified") for t, c in topics]
+        recs_b = [b.store_memory(title=t, content=c, validation="verified") for t, c in topics]
+        applied_b = b.recluster(k=2, apply=True, seed=0)
+        links_b_before = {
+            r["id"]: sorted((l["partition_id"], l["role"]) for l in b.store.get_record_partitions(r["id"], "team-b"))
+            for r in recs_b
+        }
+        applied_a = a.recluster(k=2, apply=True, seed=0)
+        # team-b 的自动分区仍归属 team-b，且链接不被 team-a recluster 破坏
+        assert all(b.store.get_partition(pid)["scope"] == "team-b" for pid in applied_b["partition_ids"])
+        assert all(a.store.get_partition(pid)["scope"] == "team-a" for pid in applied_a["partition_ids"])
+        links_b_after = {
+            r["id"]: sorted((l["partition_id"], l["role"]) for l in b.store.get_record_partitions(r["id"], "team-b"))
+            for r in recs_b
+        }
+        assert links_b_after == links_b_before
+        assert {r["id"] for r in b.search("KV Cache 数据库 前端", partitions="all", top_k=10)} == {
+            r["id"] for r in recs_b
+        }
+        assert {r["id"] for r in a.search("KV Cache 数据库 前端", partitions="all", top_k=10)} == {
+            r["id"] for r in recs_a
+        }
+    finally:
+        a.close()
+        b.close()
+
+
+def test_partition_scope_migration_from_legacy_database(tmp_path: Path):
+    import sqlite3
+    from semantic_memory.store import MemoryStore
+
+    db = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE partitions (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            parent_id TEXT,
+            keywords TEXT NOT NULL DEFAULT '[]',
+            routable INTEGER NOT NULL DEFAULT 1,
+            is_system INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO partitions(id, name, description, parent_id, keywords, routable, is_system, version, created_at, updated_at)
+        VALUES('custom_old', '旧自定义分区', '', NULL, '[]', 1, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO partitions(id, name, description, parent_id, keywords, routable, is_system, version, created_at, updated_at)
+        VALUES('inbox', '待整理', '', NULL, '[]', 0, 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+    store = MemoryStore(db, seed_default_partitions=False, default_scope="legacy-scope")
+    try:
+        cols = {row["name"] for row in store.conn.execute("PRAGMA table_info(partitions)").fetchall()}
+        assert "scope" in cols
+        assert store.get_partition("inbox")["scope"] == "*"
+        assert store.get_partition("custom_old")["scope"] == "legacy-scope"
+        assert store.get_partition("custom_old", "legacy-scope") is not None
+        assert store.get_partition("custom_old", "other-scope") is None
+    finally:
+        store.close()

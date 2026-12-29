@@ -458,3 +458,100 @@ def test_consolidate_canonical_is_deterministic_by_creation_order(tmp_path):
         assert [r["id"] for r in active] == [first["id"]]
     finally:
         mgr.close()
+
+
+def test_update_persists_session_id_and_task_id(manager: MemoryManager):
+    rec = manager.store_memory(
+        title="会话归属记录",
+        content="记录初始 session 与 task 归属。",
+        validation="verified",
+        session_id="sess-1",
+        task_id="task-1",
+    )
+    assert rec["session_id"] == "sess-1" and rec["task_id"] == "task-1"
+    updated = manager.update(rec["id"], {"session_id": "sess-2", "task_id": "task-2"}, reason="rebind")
+    assert updated["session_id"] == "sess-2"
+    assert updated["task_id"] == "task-2"
+    # 直接读取 SQLite 当前行确认真实持久化（旧实现静默丢弃这两列）
+    row = manager.store.conn.execute(
+        "SELECT session_id, task_id FROM memories WHERE id=?", (rec["id"],)
+    ).fetchone()
+    assert row["session_id"] == "sess-2" and row["task_id"] == "task-2"
+    versions = manager.get_record(rec["id"], include_versions=True)["versions"]
+    assert versions[0]["session_id"] == "sess-1" and versions[0]["task_id"] == "task-1"
+    assert versions[-1]["session_id"] == "sess-2" and versions[-1]["task_id"] == "task-2"
+
+
+def test_forget_removes_idempotency_keys(manager: MemoryManager):
+    rec = manager.store_memory(
+        title="幂等键删除测试",
+        content="该记录带幂等键写入，遗忘后键映射必须一并删除。",
+        validation="verified",
+        idempotency_key="idem-forget-1",
+    )
+    rid = rec["id"]
+    assert manager.store.get_idempotency(manager.config.scope, "idem-forget-1")["memory_id"] == rid
+    result = manager.forget(rid, reason="remove idempotency")
+    assert result["deleted"] is True
+    assert manager.store.get_idempotency(manager.config.scope, "idem-forget-1") is None
+    # 键映射清除后，同 key 重新写入会创建新记录而非静默指向已删除记录
+    again = manager.store_memory(
+        title="幂等键删除测试",
+        content="该记录带幂等键写入，遗忘后键映射必须一并删除。",
+        validation="verified",
+        idempotency_key="idem-forget-1",
+    )
+    assert again["id"] != rid
+    assert not again.get("idempotent_replay")
+    assert manager.store.get_idempotency(manager.config.scope, "idem-forget-1")["memory_id"] == again["id"]
+
+
+def test_prefetch_direct_cache_path_vector_cache_and_prefetch_hits(manager: MemoryManager):
+    rec1 = manager.store_memory(
+        title="KV Cache 前缀缓存 命中率",
+        content="KV Cache 与 Prefix Caching 命中率下降的根因记录。",
+        validation="verified",
+    )
+    rec2 = manager.store_memory(
+        title="KV Cache 驱逐 策略",
+        content="KV Cache block 驱逐策略与显存回收记录。",
+        validation="verified",
+    )
+    # 普通检索会装载进程内向量缓存
+    manager.search("KV Cache 驱逐", partitions="all", top_k=10)
+    assert rec1["id"] in manager._vector_cache and rec2["id"] in manager._vector_cache
+
+    # 按 ids 预取：写入 ids 键缓存并预热向量缓存
+    pref = manager.prefetch(ids=[rec1["id"]])
+    assert pref["record_ids"] == [rec1["id"]]
+    assert manager.store.get_prefetch(manager.config.scope, manager.config.project, pref["query_hash"]) == [rec1["id"]]
+    manager._vector_cache.pop(rec1["id"], None)
+    manager.prefetch(ids=[rec1["id"]])
+    assert rec1["id"] in manager._vector_cache
+
+    # 按 query 预取 top_k=1：检索 use_prefetch=True 命中缓存时直接对缓存 ID 集合打分，
+    # 不再走分区召回（即使 rec2 也匹配查询，也只返回缓存中的 rec1）
+    query = "KV Cache 前缀缓存 驱逐 策略"
+    pf_query = manager.prefetch(query, top_k=1)
+    assert pf_query["record_ids"] == [rec1["id"]]
+    hit = manager.search_with_meta(query, use_prefetch=True, top_k=10)
+    assert [r["id"] for r in hit["results"]] == [rec1["id"]]
+    assert hit["prefetch_hits"] == 1
+    # 日志也上报 prefetch_hits
+    log = manager.store.get_access_log(limit=1, scope=manager.config.scope)[0]
+    assert log["extra"]["prefetch_hits"] == 1
+
+    # 按 query 预取 top_k=2 命中全部缓存候选
+    pf_query2 = manager.prefetch(query, top_k=2)
+    assert len(pf_query2["record_ids"]) == 2
+    hit2 = manager.search_with_meta(query, use_prefetch=True, top_k=10)
+    assert hit2["prefetch_hits"] == 2
+    assert {r["id"] for r in hit2["results"]} == set(pf_query2["record_ids"])
+
+    # 未命中预取（不同查询）回退普通分区召回，prefetch_hits 保持 0
+    miss = manager.search_with_meta("PostgreSQL 数据库索引", use_prefetch=True, top_k=10)
+    assert miss["prefetch_hits"] == 0
+
+    # forget 同步清除向量缓存条目
+    manager.forget(rec1["id"], reason="cleanup")
+    assert rec1["id"] not in manager._vector_cache

@@ -277,3 +277,30 @@ def test_content_update_triggers_reinjection_with_new_hash(manager: MemoryManage
     assert f"{rec['id']}#{updated['content_hash'][:12]}" in seen
     fourth = manager.build_context(query, top_n=3, max_tokens=1000, session_id="sess", task_id="t1", action="prompt_submit")
     assert fourth["context"] == ""
+
+
+def test_pack_context_deduplicates_same_batch_and_counts_tokens_once(manager: MemoryManager):
+    records = _store_three(manager)
+    results = manager.search("KV Cache Prefix Caching TTFT 排队", partitions="all", top_k=10)
+    assert len(results) == 3
+    baseline = manager.pack_context([results[0], results[1]], max_tokens=4000)
+    baseline_ids = list(manager.last_packed_ids)
+    baseline_tokens = estimate_tokens(baseline)
+    # 同一批中重复出现同一记录（含不同 content_hash 字段）只打包一次
+    duplicate_batch = [
+        results[0],
+        dict(results[0]),
+        results[1],
+        dict(results[0], content_hash="f" * 64),
+    ]
+    deduped = manager.pack_context(duplicate_batch, max_tokens=4000)
+    assert manager.last_packed_ids == baseline_ids == [results[0]["id"], results[1]["id"]]
+    assert deduped == baseline
+    assert deduped.count("记忆ID:") == 2
+    # 重复项不重复扣减预算
+    assert estimate_tokens(deduped) == baseline_tokens
+    # 预算恰好容纳两条时，重复项不会把第二条挤出
+    tight_budget = baseline_tokens + 8
+    tight = manager.pack_context(duplicate_batch, max_tokens=tight_budget)
+    assert manager.last_packed_ids == baseline_ids
+    assert estimate_tokens(tight) <= tight_budget
