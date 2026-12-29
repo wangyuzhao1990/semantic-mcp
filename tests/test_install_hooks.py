@@ -384,6 +384,128 @@ def test_plan_hooks_merge_upgrades_legacy_commands_and_updates_on_scope_change()
         assert "--scope team-a" not in script_cmds[0]
 
 
+def test_mixed_entries_remove_stale_flat_command_on_upgrade_and_scope_rerun():
+    def _mixed_doc(scope: str | None = None, project: str | None = None) -> dict:
+        hooks: dict = {}
+        for event, script_name, timeout in HOOK_EVENTS:
+            cmd = build_hook_command(FAKE_PYTHON, HOOKS_DIR / script_name, scope=scope, project=project)
+            hooks[event] = [
+                {
+                    "hooks": [{"type": "command", "command": cmd, "timeout": timeout}],
+                    "command": cmd,
+                }
+            ]
+        return {"version": 1, "hooks": hooks}
+
+    # 旧版混合条目升级：嵌套 hooks 与平铺 command 都指向同一脚本，平铺 command 应被移除
+    legacy = _mixed_doc()
+    merged, changes = plan_hooks_merge(
+        legacy, HOOKS_DIR, FAKE_PYTHON, scope="team-a", project="proj-a"
+    )
+    assert len(changes) == 8 and all(c.startswith("~ ") for c in changes)
+    for event, script_name, timeout in HOOK_EVENTS:
+        entries = merged["hooks"][event]
+        assert len(entries) == 1
+        entry = entries[0]
+        assert "command" not in entry, (event, entry)
+        assert len(entry["hooks"]) == 1
+        assert entry["hooks"][0]["timeout"] == timeout
+        assert entry["hooks"][0]["command"] == build_hook_command(
+            FAKE_PYTHON, HOOKS_DIR / script_name, scope="team-a", project="proj-a"
+        )
+    # 原对象未被修改
+    assert all("command" in legacy["hooks"][event][0] for event, _, _ in HOOK_EVENTS)
+
+    # 相同 scope 重跑：幂等
+    merged_same, changes_same = plan_hooks_merge(
+        merged, HOOKS_DIR, FAKE_PYTHON, scope="team-a", project="proj-a"
+    )
+    assert changes_same == [] and merged_same == merged
+
+    # 不同 scope 重跑的混合条目：嵌套命令更新，平铺 command 移除，不残留旧 scope
+    mixed_scope = _mixed_doc(scope="team-a", project="proj-a")
+    updated, changes2 = plan_hooks_merge(
+        mixed_scope, HOOKS_DIR, FAKE_PYTHON, scope="team-b", project="proj-b"
+    )
+    assert len(changes2) == 8
+    serialized = json.dumps(updated, ensure_ascii=False)
+    assert "--scope team-a" not in serialized and "--project-name proj-a" not in serialized
+    for event, script_name, _ in HOOK_EVENTS:
+        entry = updated["hooks"][event][0]
+        assert "command" not in entry, (event, entry)
+        assert entry["hooks"][0]["command"] == build_hook_command(
+            FAKE_PYTHON, HOOKS_DIR / script_name, scope="team-b", project="proj-b"
+        )
+
+    # 非本脚本的平铺 command 不属于混合命中，应原样保留
+    custom_entry = {
+        "hooks": [
+            {
+                "type": "command",
+                "command": build_hook_command(FAKE_PYTHON, HOOKS_DIR / "stop.py"),
+                "timeout": 8,
+            }
+        ],
+        "command": "echo custom-flat",
+    }
+    preserved, _ = plan_hooks_merge(
+        {"version": 1, "hooks": {"Stop": [custom_entry]}},
+        HOOKS_DIR,
+        FAKE_PYTHON,
+        scope="team-a",
+        project="proj-a",
+    )
+    kept = preserved["hooks"]["Stop"][0]
+    assert kept["command"] == "echo custom-flat"
+    assert kept["hooks"][0]["command"] == build_hook_command(
+        FAKE_PYTHON, HOOKS_DIR / "stop.py", scope="team-a", project="proj-a"
+    )
+
+
+def test_cli_upgrades_mixed_entries_and_reruns_different_scope(tmp_path: Path):
+    project = tmp_path / "project"
+    codex_dir = project / ".codex"
+    codex_dir.mkdir(parents=True)
+    hooks_path = codex_dir / "hooks.json"
+    mixed = {"version": 1, "hooks": {}}
+    for event, script_name, timeout in HOOK_EVENTS:
+        legacy_cmd = build_hook_command(FAKE_PYTHON, HOOKS_DIR / script_name)
+        mixed["hooks"][event] = [
+            {
+                "hooks": [{"type": "command", "command": legacy_cmd, "timeout": timeout}],
+                "command": legacy_cmd,
+            }
+        ]
+    hooks_path.write_text(json.dumps(mixed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    codex_home = tmp_path / "codex-home"
+    base = [
+        "--project", str(project),
+        "--codex-home", str(codex_home),
+        "--hooks-dir", str(HOOKS_DIR),
+        "--python", sys.executable,
+    ]
+    first = _run_cli(base + ["--scope", "team-a", "--project-name", "proj-a"])
+    assert first.returncode == 0, first.stderr
+    doc1 = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for event, script_name, _ in HOOK_EVENTS:
+        entry = doc1["hooks"][event][0]
+        assert "command" not in entry, (event, entry)
+        commands = _commands_for_event(doc1, event)
+        assert len(commands) == 1
+        assert " --scope team-a --project-name proj-a" in commands[0]
+
+    second = _run_cli(base + ["--scope", "team-b", "--project-name", "proj-b"])
+    assert second.returncode == 0, second.stderr
+    doc2 = json.loads(hooks_path.read_text(encoding="utf-8"))
+    assert "--scope team-a" not in hooks_path.read_text(encoding="utf-8")
+    for event, script_name, _ in HOOK_EVENTS:
+        entry = doc2["hooks"][event][0]
+        assert "command" not in entry, (event, entry)
+        commands = _commands_for_event(doc2, event)
+        assert len(commands) == 1
+        assert " --scope team-b --project-name proj-b" in commands[0]
+
+
 def test_cli_upgrades_legacy_hooks_json_without_duplicates_and_reruns_scope(tmp_path: Path):
     project = tmp_path / "project"
     codex_dir = project / ".codex"

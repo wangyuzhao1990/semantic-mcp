@@ -248,10 +248,11 @@ def plan_hooks_merge(
                         new_entries.append(entry)
                     else:
                         changed = True
-                    # 兼容同时存在平铺 command 字段的条目
+                    # 兼容同时存在平铺 command 字段的条目：嵌套 hooks 已接管同一脚本时，
+                    # 移除平铺 command，避免旧命令按默认 scope 再执行一次
                     if isinstance(entry.get("command"), str) and _command_matches_script(entry["command"], script_path):
-                        if kept_match and entry.get("command") != command:
-                            changed = True
+                        entry.pop("command", None)
+                        changed = True
                     continue
             if isinstance(entry.get("command"), str) and _command_matches_script(entry["command"], script_path):
                 if not kept_match:

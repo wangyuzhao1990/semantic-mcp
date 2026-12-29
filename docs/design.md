@@ -2,7 +2,7 @@
 
 - 文档版本：1.0（2026-12-28）
 - 对应代码版本：`semantic-memory 0.1.0`
-- 状态：阶段 1–2 已实现并有自动化测试（125 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
+- 状态：阶段 1–2 已实现并有自动化测试（127 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
 - 范围：Codex CLI 的本地语义记忆服务（MCP stdio 工具 + 8 个生命周期 Hooks），以及未来与 vLLM 协同的边界与实验设计。Codex CLI 本身不做修改（源方案中的 3.3 Rust 源码方案仅列为路线）。
 
 ---
@@ -1199,12 +1199,12 @@ D3 avg_tokens=778.0  Recall=1.000 nDCG=0.978  latency_p95=6.76ms          vs_A=3
 
 | 命令 | 期望 |
 | --- | --- |
-| `python -m pytest -q` | `125 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
+| `python -m pytest -q` | `127 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
 | `python scripts/demo.py` | 完整演示闭环，退出码 0 |
 | `python scripts/evaluate_cases.py --experiment` | 45 条评测 + A/B/C/D1/D2/D3 汇总 |
 | `python scripts/install_hooks.py --dry-run` | 打印 8 个事件合并计划与 TOML 片段，不写任何文件（退出码 0） |
 
-测试模块清单（11 个，共 125 项）：`test_embedding.py`（10）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（10）、`test_scope.py`（10）、`test_lifecycle.py`（17）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（13）、`test_hooks.py`（15）、`test_install_hooks.py`（9）。另含 `conftest.py` 公共夹具。
+测试模块清单（11 个，共 127 项）：`test_embedding.py`（10）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（10）、`test_scope.py`（10）、`test_lifecycle.py`（17）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（13）、`test_hooks.py`（15）、`test_install_hooks.py`（11）。另含 `conftest.py` 公共夹具。
 
 测试覆盖的审查意见核心项：权限/越权隔离（`test_scope.py`、`test_mcp.py`）、脱敏（`test_security.py`、`test_lifecycle.py`）、幂等/去重/乐观并发（`test_lifecycle.py`）、墓碑先隐藏与续删（`test_lifecycle.py`）、路由/全库回退/SOAR（`test_routing.py`）、K-Means 确定性（`test_partitions.py`）、重排/预算打包/注入阈值与 seen 令牌（`test_ranking_pack.py`）、指标与 A/B/C/D（`test_evaluation.py`）、MCP 协议/只读 profile/错误码（`test_mcp.py`）、8 类 Hook/fail-open/超时/日志脱敏/队列（`test_hooks.py`）、安装器幂等/备份/dry-run（`test_install_hooks.py`）。
 
@@ -1294,7 +1294,7 @@ python scripts/install_hooks.py --write-config --readwrite
 
 安装器行为：
 
-- **幂等与升级**：按同一脚本路径识别已有 hook 条目（忽略其 `--scope`/`--project-name` 等参数）；已存在相同命令时跳过，旧版不带参数命令或不同 scope/project 重跑时原地更新为新命令，同一脚本的旧/重复条目会被移除，避免 Codex 重复执行或旧条目继续写默认 scope；无变化时不写文件、不产生新备份。
+- **幂等与升级**：按同一脚本路径识别已有 hook 条目（忽略其 `--scope`/`--project-name` 等参数）；已存在相同命令时跳过，旧版不带参数命令或不同 scope/project 重跑时原地更新为新命令，同一脚本的旧/重复条目会被移除，避免 Codex 重复执行或旧条目继续写默认 scope；同时含嵌套 hooks 列表与平铺 command 的混合条目在嵌套命中同一脚本时移除平铺 command，避免旧命令重复执行或回退默认 scope；无变化时不写文件、不产生新备份。
 - **保留已有**：读取已有 `hooks.json`，保留顶层字段、其它事件、自定义条目与同一事件下非本脚本条目，仅追加缺失条目 `{"hooks":[{"type":"command","command":<python> <abs script> --scope <scope> --project-name <project>, "timeout": N}]}`（传入的 scope/project 嵌入命令，避免 Hook 回退到默认 scope）；同一脚本的已有条目按其命令中的脚本路径匹配并原地更新，不按完整参数串重复追加。
 - **备份**：修改前把原文件复制为 `<name>.bak-<YYYYmmdd-HHMMSS>`（同秒冲突加序号）；原文件未变不备份。
 - **拒绝破坏**：已有 `hooks.json` 非法 JSON 或 `hooks` 非对象、缺少脚本时返回码 2 并在 stderr 说明，不覆盖原文件。
@@ -1449,5 +1449,5 @@ python scripts/install_hooks.py --write-config --readwrite
 | 预算默认 | context 2000、hook 2000、session 900、pre-tool 600；单条 360 字符 |
 | 去重令牌 | `record_id#content_hash[:12]`；Hook 任务键 `task_id` > `turn:{turn_id}` > `default`，PreToolUse 加 `:pretool` |
 | 评测集 | `examples/eval_cases.jsonl`（45 条：36 可答 + 9 负例）；负例阈值 0.35 |
-| 测试 | 11 个模块 125 项 pytest，全部临时目录、无网络 |
+| 测试 | 11 个模块 127 项 pytest，全部临时目录、无网络 |
 
