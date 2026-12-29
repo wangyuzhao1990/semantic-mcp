@@ -85,7 +85,7 @@ class Config:
     context_item_chars: int = 360
     hook_token_budget: int = 2000
     hook_session_budget: int = 900
-    hook_timeout_seconds: float = 4.0
+    hook_timeout_seconds: float = 10.0
     pre_tool_token_budget: int = 600
     # 自动注入（Hook additionalContext）只允许已确认事实；需要放宽时显式配置。
     inject_validations: tuple[str, ...] = ("verified",)
@@ -218,7 +218,7 @@ class Config:
             context_item_chars=_env_int(env.get("SEMANTIC_MEMORY_CONTEXT_ITEM_CHARS"), 360, 40, 5000),
             hook_token_budget=_env_int(env.get("SEMANTIC_MEMORY_HOOK_TOKEN_BUDGET"), 2000, 40, 200000),
             hook_session_budget=_env_int(env.get("SEMANTIC_MEMORY_HOOK_SESSION_BUDGET"), 900, 40, 200000),
-            hook_timeout_seconds=_env_float(env.get("SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS"), 4.0, 0.2, 60.0),
+            hook_timeout_seconds=_env_float(env.get("SEMANTIC_MEMORY_HOOK_TIMEOUT_SECONDS"), 10.0, 0.2, 60.0),
             pre_tool_token_budget=_env_int(env.get("SEMANTIC_MEMORY_PRE_TOOL_TOKEN_BUDGET"), 600, 40, 20000),
             inject_validations=tuple(
                 part.strip().lower()

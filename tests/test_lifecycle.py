@@ -555,3 +555,70 @@ def test_prefetch_direct_cache_path_vector_cache_and_prefetch_hits(manager: Memo
     # forget 同步清除向量缓存条目
     manager.forget(rec1["id"], reason="cleanup")
     assert rec1["id"] not in manager._vector_cache
+
+
+def test_prefetch_shortcut_respects_explicit_partition_filters(manager: MemoryManager):
+    from semantic_memory.store import query_hash
+
+    rec_kv = manager.store_memory(
+        title="KV Cache 前缀缓存 命中率",
+        content="KV Cache 与 Prefix Caching 命中率下降的根因记录。",
+        validation="verified",
+        partition="kv_cache",
+    )
+    rec_pg = manager.store_memory(
+        title="PostgreSQL 数据库 索引",
+        content="PostgreSQL 数据库表结构与索引设计记录。",
+        validation="verified",
+        partition="database_design",
+    )
+    query = "KV Cache PostgreSQL 数据库"
+    qh = query_hash(query)
+    # 模拟预取缓存同时包含两个分区的记录
+    manager.store.put_prefetch(
+        manager.config.scope,
+        manager.config.project,
+        qh,
+        [rec_kv["id"], rec_pg["id"]],
+        300,
+    )
+    # 无显式分区过滤：走预取快捷路径返回缓存中的两条
+    hit = manager.search_with_meta(query, use_prefetch=True, top_k=10)
+    assert {r["id"] for r in hit["results"]} == {rec_kv["id"], rec_pg["id"]}
+    assert hit["prefetch_hits"] == 2
+    # 显式 partition / partitions 过滤优先，不得返回请求分区外的缓存记录
+    only_kv = manager.search_with_meta(query, partition="kv_cache", use_prefetch=True, top_k=10)
+    assert {r["id"] for r in only_kv["results"]} == {rec_kv["id"]}
+    assert only_kv["prefetch_hits"] == 0
+    only_pg = manager.search_with_meta(query, partitions=["database_design"], use_prefetch=True, top_k=10)
+    assert {r["id"] for r in only_pg["results"]} == {rec_pg["id"]}
+    assert only_pg["prefetch_hits"] == 0
+    all_res = manager.search_with_meta(query, partitions="all", use_prefetch=True, top_k=10)
+    assert {r["id"] for r in all_res["results"]} == {rec_kv["id"], rec_pg["id"]}
+    assert all_res["prefetch_hits"] == 0
+
+
+def test_update_validation_recomputes_confidence_unless_explicit(manager: MemoryManager):
+    rec = manager.store_memory(
+        title="验证级别与置信度",
+        content="记录初始为 verified 且自定义置信度 0.95。",
+        validation="verified",
+        confidence=0.95,
+    )
+    rid = rec["id"]
+    assert rec["confidence"] == 0.95
+    # 仅改 validation：按新 validation 的默认置信度重算
+    updated = manager.update(rid, {"validation": "hypothesis"})
+    assert updated["validation"] == "hypothesis"
+    assert updated["confidence"] == 0.4
+    # 仅改其它字段：保留现有 confidence
+    updated = manager.update(rid, {"title": "验证级别与置信度（标题更新）"})
+    assert updated["confidence"] == 0.4
+    updated = manager.update(rid, {"validation": "verified"})
+    assert updated["confidence"] == 0.85
+    # 显式提供 confidence 时以显式值为准
+    updated = manager.update(rid, {"validation": "observation", "confidence": 0.9})
+    assert updated["confidence"] == 0.9
+    # supersede 路径同样重算
+    superseded = manager.update(rid, {"validation": "hypothesis"}, supersede=True)
+    assert superseded["confidence"] == 0.4

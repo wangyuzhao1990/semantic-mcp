@@ -291,3 +291,51 @@ def test_partition_scope_migration_from_legacy_database(tmp_path: Path):
         assert store.get_partition("custom_old", "other-scope") is None
     finally:
         store.close()
+
+
+def test_partition_scope_migration_infers_owner_from_record_links(tmp_path: Path):
+    import sqlite3
+
+    home = tmp_path / "old-db"
+    home.mkdir(parents=True, exist_ok=True)
+    cfg_a = Config(home=home, scope="team-a", project="proj", allowed_scopes=("team-a", "team-b"), mcp_profile="readwrite")
+    cfg_b = Config(home=home, scope="team-b", project="proj", allowed_scopes=("team-a", "team-b"), mcp_profile="readwrite")
+    a = MemoryManager(cfg_a)
+    b = MemoryManager(cfg_b)
+    try:
+        a.create_partition("A 旧分区", partition_id="legacy_a", keywords=["legacy"])
+        b.create_partition("B 旧分区", partition_id="legacy_b", keywords=["legacy"])
+        rec_a = a.store_memory(
+            title="legacy A 记录", content="team-a legacy 记录内容。", validation="verified", partition="legacy_a"
+        )
+        rec_b = b.store_memory(
+            title="legacy B 记录", content="team-b legacy 记录内容。", validation="verified", partition="legacy_b"
+        )
+    finally:
+        a.close()
+        b.close()
+    # 模拟旧库：partitions 没有 scope 列
+    conn = sqlite3.connect(str(cfg_a.db_path))
+    conn.execute("ALTER TABLE partitions DROP COLUMN scope")
+    conn.commit()
+    conn.close()
+    # 先由 team-a 打开旧库；legacy_b 仍应根据 record_partitions 推断归属 team-b
+    first = MemoryManager(cfg_a)
+    try:
+        assert first.store.get_partition("legacy_a", "team-a") is not None
+        assert first.store.get_partition("legacy_b", "team-b") is not None
+        assert first.store.get_partition("legacy_b", "team-a") is None
+        res_a = first.search("legacy 记录", partitions="all", top_k=10)
+        assert {r["id"] for r in res_a} == {rec_a["id"]}
+        assert "legacy_b" not in {p["id"] for p in first.list_partitions()}
+        assert "legacy_a" in {p["id"] for p in first.list_partitions()}
+    finally:
+        first.close()
+    second = MemoryManager(cfg_b)
+    try:
+        res_b = second.search("legacy 记录", partitions="all", top_k=10)
+        assert {r["id"] for r in res_b} == {rec_b["id"]}
+        assert second.store.get_partition("legacy_b", "team-b") is not None
+        assert second.store.get_partition("legacy_a", "team-b") is None
+    finally:
+        second.close()

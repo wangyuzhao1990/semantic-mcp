@@ -6,7 +6,13 @@ import math
 
 import pytest
 
-from semantic_memory.embedding import HashEmbedder, build_embedder, cosine_similarity
+from semantic_memory.embedding import (
+    EmbeddingError,
+    HashEmbedder,
+    OpenAICompatibleEmbedder,
+    build_embedder,
+    cosine_similarity,
+)
 from semantic_memory.config import Config
 
 
@@ -76,3 +82,81 @@ def test_build_embedder_defaults_to_hash():
 def test_build_embedder_respects_dim():
     emb = build_embedder(Config(embedding_dim=96))
     assert len(emb.embed("测试")) == 96
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = __import__("json").dumps(payload).encode("utf-8")
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        return self._body
+
+
+def test_openai_compatible_embedder_request_parse_and_model_tag(monkeypatch):
+    import json
+    import urllib.request
+
+    captured: dict = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["data"] = json.loads(request.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeHTTPResponse(
+            {
+                "data": [
+                    {"index": 1, "embedding": [0.0, 1.0, 0.0]},
+                    {"index": 0, "embedding": [1.0, 0.0, 0.0]},
+                ]
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    emb = OpenAICompatibleEmbedder(
+        base_url="http://localhost:9999/v1",
+        model="BAAI/bge-m3",
+        api_key="test-key",
+        timeout=1.5,
+    )
+    vectors = emb.embed_batch(["first", "second"])
+    assert vectors == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    assert emb.dimension == 3
+    assert emb.last_fallback is False and emb.last_error is None
+    assert captured["url"] == "http://localhost:9999/v1/embeddings"
+    assert captured["data"] == {"model": "BAAI/bge-m3", "input": ["first", "second"]}
+    assert captured["headers"].get("Authorization") == "Bearer test-key"
+    assert captured["timeout"] == 1.5
+    cfg = Config(
+        embedding_provider="openai_compatible",
+        embedding_model="BAAI/bge-m3",
+        embedding_base_url="http://localhost:9999/v1",
+    )
+    built = build_embedder(cfg)
+    assert isinstance(built, OpenAICompatibleEmbedder)
+    assert built.model_name == "BAAI/bge-m3"
+
+
+def test_openai_compatible_embedder_falls_back_to_hash_on_network_error(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def failing_urlopen(*args, **kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
+    emb = OpenAICompatibleEmbedder(base_url="http://127.0.0.1:1", fallback=True, fallback_dim=64)
+    text = "KV Cache 前缀缓存 TTFT"
+    vec = emb.embed(text)
+    assert emb.last_fallback is True
+    assert "connection refused" in (emb.last_error or "")
+    assert vec == HashEmbedder(dim=64).embed(text)
+    strict = OpenAICompatibleEmbedder(base_url="http://127.0.0.1:1", fallback=False, fallback_dim=64)
+    with pytest.raises(EmbeddingError):
+        strict.embed(text)

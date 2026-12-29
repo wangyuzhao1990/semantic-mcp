@@ -613,3 +613,21 @@ def test_post_compact_links_most_recent_pre_compact_by_timestamp(home: Path, cfg
     compacts = {l["to_record_id"] for l in post["links"] if l["relation"] == "compacts"}
     assert compacts == {ordered[0]["id"], ordered[1]["id"]}
     assert ordered[2]["id"] not in compacts
+
+
+def test_hook_internal_timeout_default_covers_example_timeouts():
+    import json
+
+    from conftest import ROOT
+
+    cfg = Config()
+    examples = json.loads((ROOT / "examples" / "hooks.json").read_text(encoding="utf-8"))
+    timeouts = [
+        item["timeout"]
+        for event in examples["hooks"].values()
+        for entry in event
+        for item in entry.get("hooks", [])
+    ]
+    assert timeouts and max(timeouts) == 10
+    assert cfg.hook_timeout_seconds >= max(timeouts)
+    assert Config.from_env({}).hook_timeout_seconds == cfg.hook_timeout_seconds

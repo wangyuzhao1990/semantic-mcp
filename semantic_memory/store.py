@@ -318,10 +318,28 @@ class MemoryStore:
                 self.conn.execute("ALTER TABLE partitions ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
             if "scope" not in cols:
                 self.conn.execute("ALTER TABLE partitions ADD COLUMN scope TEXT NOT NULL DEFAULT '*'")
-                # 旧库没有 scope 归属：内置系统模板（含 auto_clusters 父分区）视为全局 '*'，
-                # 既有用户自定义分区（如旧版 auto_cluster_* 叶子）归默认 scope（缺省 'default'）。
-                legacy_scope = self.default_scope or "default"
-                self.conn.execute("UPDATE partitions SET scope=? WHERE is_system=0", (legacy_scope,))
+                # 旧库没有 scope 归属：内置系统模板（含 auto_clusters 父分区）视为全局 '*'；
+                # 既有用户分区优先按 record_partitions JOIN memories 的多数/最早 scope 推断
+                # （多次打开时结果与首个 opener 的默认 scope 无关），无成员时回退默认 scope。
+                legacy_default = self.default_scope or "default"
+                legacy_ids = [
+                    row["id"]
+                    for row in self.conn.execute(
+                        "SELECT id FROM partitions WHERE is_system=0"
+                    ).fetchall()
+                ]
+                for pid in legacy_ids:
+                    inferred = self.conn.execute(
+                        """SELECT m.scope AS scope, COUNT(*) AS c, MIN(rp.created_at) AS first_at
+                           FROM record_partitions rp JOIN memories m ON m.id = rp.record_id
+                           WHERE rp.partition_id=?
+                           GROUP BY m.scope
+                           ORDER BY c DESC, first_at ASC, m.scope ASC
+                           LIMIT 1""",
+                        (pid,),
+                    ).fetchone()
+                    owner = inferred["scope"] if inferred and inferred["scope"] else legacy_default
+                    self.conn.execute("UPDATE partitions SET scope=? WHERE id=?", (owner, pid))
             self.conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('index_version', ?)", (INDEX_VERSION,)
             )

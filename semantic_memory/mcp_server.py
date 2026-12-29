@@ -182,7 +182,6 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "apply": {"type": "boolean", "default": True, "description": "recluster 为 false 时仅预览不落库"},
                 "record_id": {"type": "string", "description": "action=assign 时的记录 ID"},
             },
-            required=["action"],
         ),
     },
     "memory_route": {
@@ -760,17 +759,22 @@ class MCPServer:
         redactions = rec.pop("redactions", {})
         deduped = rec.pop("deduplicated", False)
         idem_replay = rec.pop("idempotent_replay", False)
-        return {
+        response: dict[str, Any] = {
             "record": _normalize_result_record(rec),
             "record_id": rec["id"],
             "version": rec.get("version", 1),
             "primary_partition": rec.get("primary_partition"),
             "primary_partition_name": rec.get("primary_partition_name"),
             "partitions": rec.get("partitions", []),
-            "redactions": redactions,
-            "deduplicated": deduped,
-            "idempotent_replay": idem_replay,
         }
+        # 设计 §7.3.3：仅在发生脱敏/去重/幂等重放时包含相应字段。
+        if redactions:
+            response["redactions"] = redactions
+        if deduped:
+            response["deduplicated"] = True
+        if idem_replay:
+            response["idempotent_replay"] = True
+        return response
 
     def _tool_partition(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         manager = self.manager

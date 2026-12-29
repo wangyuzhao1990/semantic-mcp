@@ -49,9 +49,13 @@ def test_tool_definitions_contract_and_schemas():
         assert schema["additionalProperties"] is False
         assert "trace_id" in schema["properties"]
         assert isinstance(definition["description"], str) and len(definition["description"]) > 20
-    for name in ("memory_search", "memory_store", "memory_update", "memory_forget", "memory_partition", "memory_route"):
+    for name in ("memory_search", "memory_store", "memory_update", "memory_forget", "memory_route"):
         assert "required" in TOOL_DEFINITIONS[name]["inputSchema"]
     assert "query" in TOOL_DEFINITIONS["memory_search"]["inputSchema"]["required"]
+    # design §7.3.4：memory_partition 的 action 缺省为 list，不是必填项
+    mp_schema = TOOL_DEFINITIONS["memory_partition"]["inputSchema"]
+    assert "required" not in mp_schema
+    assert mp_schema["properties"]["action"]["default"] == "list"
     assert {"title", "content"} <= set(TOOL_DEFINITIONS["memory_store"]["inputSchema"]["required"])
 
 
@@ -219,8 +223,9 @@ def test_readwrite_profile_full_lifecycle(make_config):
         assert stored["primary_partition"] is not None and stored["primary_partition"] != "inbox"
         assert stored["record"]["id"] == rid
         assert stored["record"]["content"].startswith("max_num_seqs=256")
-        assert stored["redactions"] == {}
-        assert stored["deduplicated"] is False and stored["idempotent_replay"] is False
+        # design §7.3.3：未发生脱敏/去重/重放时不包含相应字段
+        assert "redactions" not in stored
+        assert "deduplicated" not in stored and "idempotent_replay" not in stored
         assert stored["trace_id"] == "trace-write-1"
         assert stored["partitions"] and any(p["role"] == "primary" for p in stored["partitions"])
 
@@ -586,3 +591,87 @@ def test_mcp_missing_or_cross_scope_update_forget_assign_return_not_found(home, 
         assert check_b.store.get_partition("b_private", "team-a") is None
     finally:
         check_b.close()
+
+
+def test_memory_partition_default_action_and_global_template_not_found(make_config):
+    server = MCPServer(make_config(mcp_profile="readwrite"))
+    try:
+        result, listed = _call(server, "memory_partition", {}, 1)
+        assert result["isError"] is False
+        assert listed["partition_count"] >= 21
+        assert any(p["id"] == "kv_cache" for p in listed["partitions"])
+        for idx, (action, part_id) in enumerate(
+            [("rename", "request_scheduling"), ("update", "kv_cache"), ("delete", "inbox")], start=2
+        ):
+            args = {"action": action, "partition_id": part_id}
+            if action in ("rename", "update"):
+                args["name"] = "越权改名"
+            res, payload = _call(server, "memory_partition", args, idx)
+            assert res["isError"] is True, (action, part_id, payload)
+            assert payload["error"]["code"] == "NOT_FOUND", (action, part_id, payload)
+            assert payload["error"]["field"] == "partition_id"
+    finally:
+        server.close()
+
+
+def test_mcp_memory_update_unknown_field_reports_field_and_redaction_flags(make_config):
+    server = MCPServer(make_config(mcp_profile="readwrite"))
+    try:
+        secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        _, stored = _call(
+            server,
+            "memory_store",
+            {"title": "脱敏存储", "content": f"调用 key={secret} 的实验记录。", "validation": "verified"},
+            1,
+        )
+        rid = stored["record_id"]
+        assert stored["redactions"] and any(v >= 1 for v in stored["redactions"].values())
+        assert secret not in stored["record"]["content"]
+        assert "deduplicated" not in stored and "idempotent_replay" not in stored
+
+        for idx, args in enumerate(
+            [
+                {"id": rid, "changes": {"bogus_field": 1}},
+                {"id": rid, "changes": {"bogus_field": 1}, "supersede": True},
+            ],
+            start=2,
+        ):
+            res, payload = _call(server, "memory_update", args, idx)
+            assert res["isError"] is True and payload["error"]["code"] == "VALIDATION_ERROR"
+            assert payload["error"]["field"] == "bogus_field"
+
+        # validation 更新未显式给 confidence 时按新验证级别默认置信度重算
+        _, updated = _call(server, "memory_update", {"id": rid, "changes": {"validation": "hypothesis"}}, 4)
+        assert updated["record"]["validation"] == "hypothesis"
+        assert updated["record"]["confidence"] == 0.4
+        _, updated2 = _call(server, "memory_update", {"id": rid, "changes": {"title": "脱敏存储更新"}}, 5)
+        assert updated2["record"]["confidence"] == 0.4
+        _, updated3 = _call(server, "memory_update", {"id": rid, "changes": {"validation": "verified"}}, 6)
+        assert updated3["record"]["confidence"] == 0.85
+        _, updated4 = _call(server, "memory_update", {"id": rid, "changes": {"validation": "observation", "confidence": 0.9}}, 7)
+        assert updated4["record"]["confidence"] == 0.9
+    finally:
+        server.close()
+
+
+def test_jsonrpc_nonempty_batch_processes_in_order_and_skips_notifications(make_config):
+    import io
+
+    server = MCPServer(make_config(mcp_profile="readonly"))
+    batch = [
+        _req(1, "ping"),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        _req(2, "resources/list"),
+        {"jsonrpc": "1.0", "id": 3, "method": "ping"},
+        _req(4, "prompts/list"),
+    ]
+    stdout = io.StringIO()
+    server.serve(io.StringIO(json.dumps(batch) + "\n"), stdout)
+    lines = [line for line in stdout.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 1
+    responses = json.loads(lines[0])
+    assert isinstance(responses, list) and len(responses) == 4
+    assert responses[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert responses[1] == {"jsonrpc": "2.0", "id": 2, "result": {"resources": []}}
+    assert responses[2]["id"] == 3 and responses[2]["error"]["code"] == -32600
+    assert responses[3] == {"jsonrpc": "2.0", "id": 4, "result": {"prompts": []}}

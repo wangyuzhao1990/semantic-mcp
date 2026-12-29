@@ -846,7 +846,7 @@ def execute_hook(event_name: str, payload: Mapping[str, Any], config: Config | N
         finally:
             manager.close()
 
-    timeout = float(getattr(cfg, "hook_timeout_seconds", 4.0) or 4.0)
+    timeout = float(getattr(cfg, "hook_timeout_seconds", 10.0) or 10.0)
     outcome, value, elapsed_ms = _run_with_timeout(task, timeout)
     log_record: dict[str, Any] = {
         "ts": utc_now(),

@@ -262,10 +262,12 @@ class MemoryManager:
             )
         if not partial or present("status"):
             fields["status"] = validate_enum(payload.get("status"), STATUSES, "status", "active")
-        if not partial or present("confidence"):
+        if not partial or present("confidence") or present("validation"):
             if present("confidence") and payload.get("confidence") not in (None, ""):
                 fields["confidence"] = clean_confidence(payload.get("confidence"))
             else:
+                # 未显式提供 confidence：按本次（或既有）validation 的默认值重算，
+                # 使 validation 变更同步更新置信度；无关字段的部分更新不触碰 confidence。
                 validation = fields.get("validation") or (existing or {}).get("validation") or "observation"
                 fields["confidence"] = CONFIDENCE_DEFAULT.get(validation, 0.6)
 
@@ -696,9 +698,9 @@ class MemoryManager:
         for forbidden in ("scope", "project"):
             if forbidden in clean_changes:
                 raise ValidationError(f"不允许通过 update 修改 {forbidden}", forbidden)
-        unknown = set(clean_changes) - _ALLOWED_UPDATE_FIELDS
+        unknown = sorted(set(clean_changes) - _ALLOWED_UPDATE_FIELDS)
         if unknown:
-            raise ValidationError(f"不支持的更新字段：{', '.join(sorted(unknown))}")
+            raise ValidationError(f"不支持的更新字段：{', '.join(unknown)}", unknown[0])
         partial_fields, redactions = self._prepare_fields(clean_changes, partial=True, existing=existing)
         if "content" in partial_fields and "summary" not in clean_changes:
             if str(existing.get("summary", "")) == self._derive_summary(str(existing.get("content", ""))):
@@ -805,9 +807,9 @@ class MemoryManager:
         for forbidden in ("scope", "project", "id", "version"):
             if forbidden in clean_changes:
                 raise ValidationError(f"不允许通过 update 修改 {forbidden}", forbidden)
-        unknown = set(clean_changes) - _ALLOWED_UPDATE_FIELDS
+        unknown = sorted(set(clean_changes) - _ALLOWED_UPDATE_FIELDS)
         if unknown:
-            raise ValidationError(f"不支持的更新字段：{', '.join(sorted(unknown))}")
+            raise ValidationError(f"不支持的更新字段：{', '.join(unknown)}", unknown[0])
         if not clean_changes and not explicit_partition:
             rec = self.store.get_record(record_id, scope)
             assert rec is not None
@@ -1216,7 +1218,7 @@ class MemoryManager:
         if not part:
             raise NotFoundError(f"分区不存在或不在当前 scope：{partition_id}", "partition_id")
         if part.get("scope") == "*":
-            raise ValidationError(f"全局系统分区不可通过 scope 修改：{partition_id}", "partition_id")
+            raise NotFoundError(f"全局系统分区不可通过 scoped API 修改：{partition_id}", "partition_id")
         fields: dict[str, Any] = {}
         if name is not None:
             fields["name"] = clean_text(name, 80, "name", required=True)
@@ -1260,8 +1262,10 @@ class MemoryManager:
         part = self.store.get_partition(partition_id, scope)
         if not part:
             raise NotFoundError(f"分区不存在或不在当前 scope：{partition_id}", "partition_id")
-        if part.get("scope") == "*" or part["is_system"]:
-            raise ValidationError(f"全局/系统默认分区不可删除：{partition_id}", "partition_id")
+        if part.get("scope") == "*":
+            raise NotFoundError(f"全局系统分区不可通过 scoped API 删除：{partition_id}", "partition_id")
+        if part["is_system"]:
+            raise ValidationError(f"系统分区不可删除：{partition_id}", "partition_id")
         children = [p for p in self.store.list_partitions(scope) if p["parent_id"] == partition_id]
         if children:
             raise ValidationError("存在子分区，请先迁移或删除子分区", "partition_id")
@@ -1853,7 +1857,8 @@ class MemoryManager:
         prefetch_hits = 0
         qh = query_hash(text) if text else ""
         cached_ids: list[str] | None = None
-        if use_prefetch and qh:
+        # 显式 partition/partitions 过滤优先于预取快捷路径，避免返回请求分区之外的缓存记录。
+        if use_prefetch and qh and partition is None and partitions is None:
             cached_ids = self.store.get_prefetch(scope, project, qh)
         if cached_ids is not None:
             cached_records = self.store.list_records(
