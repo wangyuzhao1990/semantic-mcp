@@ -109,7 +109,7 @@ flowchart LR
 │   ├── codex-config.toml          # MCP 配置示例
 │   ├── hooks.json                 # 8 事件配置示例（命令 + 超时）
 │   └── eval_cases.jsonl           # 45 条评测集（36 可答 + 9 负例）
-├── tests/                         # 11 个测试模块 + conftest.py（115 项）
+├── tests/                         # 11 个测试模块 + conftest.py（123 项）
 ├── pyproject.toml
 ├── README.md
 └── .gitignore
@@ -159,7 +159,7 @@ python scripts/install_hooks.py --project . --scope default --allowed-scopes def
 python scripts/install_hooks.py --write-config   # 可选：同时把 [mcp_servers.semantic-memory] 写入 ~/.codex/config.toml
 ```
 
-- 幂等合并到 `<project>/.codex/hooks.json`：保留已有事件/其它配置，修改前自动备份为 `hooks.json.bak-YYYYmmdd-HHMMSS`；已有 JSON 非法或缺少 `hooks/*.py` 时拒绝写入（返回码 2）。
+- 幂等合并到 `<project>/.codex/hooks.json`：保留已有事件/其它配置，修改前自动备份为 `hooks.json.bak-YYYYmmdd-HHMMSS`；生成的 Hook 命令内嵌 `--scope`/`--project-name`（与 MCP 配置一致，避免 Hook 写入默认 scope）；已有 JSON 非法或缺少 `hooks/*.py` 时拒绝写入（返回码 2）。
 - 可加 `--readwrite`、`--replace-config`、`--codex-home`、`--python`、`--hooks-dir` 等参数。
 - 安装后请在 Codex 中打开 `/hooks` 审阅并信任命令，重启 Codex。
 - 注意：`.codex/hooks.json` 通常会纳入版本控制，**拉取仓库即可执行其中的命令**——请只合并经过审查的变更，或用受控配置下发（详见 `docs/design.md` §8.9）。
@@ -282,21 +282,21 @@ D3 avg_tokens=778.0   Recall=1.000  nDCG=0.978  vs_A=35.6% vs_C=0.0%  （D1+D2�
 python -m pytest -q
 ```
 
-最近一次运行：**115 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
+最近一次运行：**123 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
 
 | 模块 | 覆盖 |
 | --- | --- |
 | `test_embedding.py`（10） | Hash 嵌入确定性/维度/归一化、OpenAI 兼容请求解析与失败回退 |
 | `test_security.py`（12） | 校验、各类脱敏规则、来源清洗、scope 白名单 |
 | `test_routing.py`（14） | 特征提取、分区打分、阈值、SOAR 溢出、全库回退 |
-| `test_partitions.py`（9） | 21 模板、分区 CRUD、确定性 K-Means、recluster（跨 manager/插入顺序重放一致，scope/project 隔离与失效主分区回退） |
-| `test_scope.py`（8） | scope 隔离、越权拒绝、缓存/审计过滤、分区 scope 归属与旧库成员链接推断迁移、跨 scope 重聚类隔离 |
-| `test_lifecycle.py`（16） | 写入/幂等/去重/并发/更新/取代/合并/墓碑删除/续删/幂等键清理/预取命中与显式分区过滤/validation 重算置信度 |
+| `test_partitions.py`（10） | 21 模板、分区 CRUD、确定性 K-Means、recluster（跨 manager/插入顺序重放一致，scope/project 隔离与失效主分区回退）、删除分区主/副角色迁移 |
+| `test_scope.py`（10） | scope 隔离、越权拒绝、缓存/审计过滤、分区 scope 归属与旧库成员链接推断迁移、跨 scope 重聚类隔离、错误 scope 删除保护、rerank 词表隔离 |
+| `test_lifecycle.py`（17） | 写入/幂等/去重/并发/更新/取代/合并/墓碑删除/续删/幂等键清理/预取命中与显式分区过滤/validation 重算置信度/版本清理计数 |
 | `test_ranking_pack.py`（8） | 重排权重、注入门槛、预算打包、seen 令牌去重、批内去重与 token 计数 |
 | `test_evaluation.py`（7） | 指标、分位数、A/B/C/D1/D2/D3 |
-| `test_mcp.py`（12） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知、空批量、服务端 Schema 校验、NOT_FOUND、默认 action、更新字段校验 |
-| `test_hooks.py`（13） | 8 类 Hook、fail-open、超时、输入容错、日志脱敏、维护队列、PostCompact 时间戳排序、内部超时默认对齐 |
-| `test_install_hooks.py`（6） | 幂等合并、保留已有、备份、dry-run、TOML 合并、示例一致性 |
+| `test_mcp.py`（13） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知、空批量、服务端 Schema 校验、NOT_FOUND、默认 action、更新字段校验、content_truncated 边界 |
+| `test_hooks.py`（15） | 8 类 Hook、fail-open、超时、输入容错、日志脱敏（含重解析失败回退）、维护队列、PostCompact 时间戳排序、内部超时默认对齐、Hook scope/project 命令行覆盖 |
+| `test_install_hooks.py`（7） | 幂等合并、保留已有、备份、dry-run、TOML 合并、示例一致性、Hook 命令 scope/project 标志 |
 
 ## 安全与隐私
 
@@ -329,6 +329,7 @@ python -m pytest -q
 ## 已知限制与路线（摘要）
 
 - 阶段 1–2（本仓库）已实现：本地记忆服务、分区数据模型、MCP（9 工具，只读默认）、8 Hooks、安装器、演示与 45 条评测闭环。
+- 已知限制：`Stop` Hook 的无结构输出依赖正则分类，否定/反讽语句可能被误判为 `verified`；建议使用结构化 `verified_facts` 或人工写入（候选区/人工晋升为路线事项）。
 - 阶段 3–6 路线：倒排 BM25/稀疏向量混合、ANN/远端向量库、`EvidenceSpan`/`SourceSnapshot`、候选区与人工晋升、记录级 TTL/保留期、独立 outbox 清理 worker、租户/ACL 与权限撤销缓存失效、熔断/重试、游标分页、审计/反馈工具、真实 Codex + vLLM 端到端实验（内置记忆开关分层、端到端 Token/成本、置信区间与高级指标）、KV Cache 语义分区/选择式召回/预取/cache-aware routing。
 - 当前为单进程 SQLite 暴力余弦（数千至数万条记录适用）；默认 Hash 嵌入离线确定性但语义质量弱于真实嵌入模型，生产可切换 OpenAI 兼容嵌入（`openai_compatible`）。
 

@@ -2,7 +2,7 @@
 
 - 文档版本：1.0（2026-12-28）
 - 对应代码版本：`semantic-memory 0.1.0`
-- 状态：阶段 1–2 已实现并有自动化测试（115 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
+- 状态：阶段 1–2 已实现并有自动化测试（123 项 pytest）与闭环评测；阶段 3–6 为路线规划，文中逐项标注「已实现 / 部分实现 / 路线」。
 - 范围：Codex CLI 的本地语义记忆服务（MCP stdio 工具 + 8 个生命周期 Hooks），以及未来与 vLLM 协同的边界与实验设计。Codex CLI 本身不做修改（源方案中的 3.3 Rust 源码方案仅列为路线）。
 
 ---
@@ -459,7 +459,7 @@ CREATE TABLE memories (
 | 取代更新 | `memory_update(supersede=true)` | 校验 `expected_version`→创建新 ID 记录→旧记录 `status=superseded` 且 `metadata.superseded_by=新ID`→新记录 `metadata.supersedes=旧ID`→`record_links(supersedes)`→审计 | `update_supersede` |
 | 失效/归档 | `memory_update(status="invalidated"/"archived")` 或 `memory_invalidate`/`memory_archive` 辅助 | 更新状态，不再参与检索/注入 | `invalidate` / `archive` |
 | 合并 | `memory_consolidate` | 并查集按内容哈希（`by_hash`）与向量余弦 ≥ 阈值（默认 0.94）分组；记录按 `(created_at, rowid, id)` 稳定排序，每组选规范记录（验证级别高→置信度高→来源多→创建/插入顺序早）；合并标签/实体/文件/错误码/版本范围、取最大置信度、追加全部来源；重复记录 `status=superseded` + `metadata.consolidated_into` + `record_links(consolidates)`；重建中心；`dry_run` 仅报告 | `consolidate` |
-| 遗忘 | `memory_forget` | 见 §9.5：墓碑先写→立即隐藏→同步清理→墓碑 `done` | `forget` |
+| 遗忘 | `memory_forget` | 见 §9.5：墓碑先写→立即隐藏→同步清理→墓碑 `done`；`cleanup.deleted_versions` 为实际删除的 `memory_versions` 行数 | `forget` |
 | 分区管理 | `memory_partition` | list/create/rename/update/delete/rebuild/recluster/assign | `partition_*` |
 | 预取 | `memory_prefetch` | 写 `prefetch_cache` 并预热 `_vector_cache` | `prefetch` |
 | 会话结束维护 | SessionEnd Hook | 入队 `maintenance_queue`（`consolidate`），排空本 scope/project 待办，审计 | `session_end_maintenance` |
@@ -730,7 +730,7 @@ score = 0.50 * vector
 输出：`{record, record_id, scope, project, version, content_truncated, version_count, trace_id}`。
 
 - 记录不存在、已遗忘（墓碑隐藏）、超出当前 scope，返回 `NOT_FOUND`（不泄露其它 scope 是否存在）。
-- `include_versions=true` 返回 `versions`（`memory_versions` 列表，去除 embedding）与 `version_count`；否则 `version_count` 为 `null`。`content_truncated = len(content) >= max_content_chars`（默认 20000 字符上限）。
+- `include_versions=true` 返回 `versions`（`memory_versions` 列表，去除 embedding）与 `version_count`；否则 `version_count` 为 `null`。`content_truncated = len(content) > max_content_chars`（默认 20000 字符上限；恰好等于上限不算截断）。
 
 #### 7.3.3 `memory_store`（读写）
 
@@ -745,7 +745,7 @@ score = 0.50 * vector
 输入：`action`（枚举 `list/create/rename/update/delete/rebuild/recluster/assign`，默认 `list`）、`scope`、`project`、`partition_id`、`name`、`description`、`parent_id`、`keywords`、`routable`、`reassign_to`（默认 `inbox`）、`recluster`（boolean，用于 `rebuild` 时同时重聚类）、`k`（≥1）、`seed`（默认 0）、`apply`（默认 true）、`record_id`、`trace_id`。
 
 - `list`：返回 `{scope, partition_count, partitions}`；仅包含全局模板（`scope='*'`）与本 scope 自有分区。
-- `create/rename/update/delete`：校验分区存在与 ID 规范；创建时生成 `scope=当前 scope` 的自定义分区，`parent_id` 必须对本 scope 可见（全局模板或本 scope 分区）；rename/update/delete 目标必须是本 scope 自有分区，全局模板或跨 scope 目标返回 `NOT_FOUND`（全局模板不可通过 scoped API 修改/删除；本 scope 的系统自动聚类分区不可删除，返回 `VALIDATION_ERROR`）；删除时把该分区下本 scope 记录主分区重分配到 `reassign_to`（不存在或不可见则 `VALIDATION_ERROR`）。
+- `create/rename/update/delete`：校验分区存在与 ID 规范；创建时生成 `scope=当前 scope` 的自定义分区，`parent_id` 必须对本 scope 可见（全局模板或本 scope 分区）；rename/update/delete 目标必须是本 scope 自有分区，全局模板或跨 scope 目标返回 `NOT_FOUND`（全局模板不可通过 scoped API 修改/删除；本 scope 的系统自动聚类分区不可删除，返回 `VALIDATION_ERROR`）；删除时把该分区下本 scope 记录归属重分配到 `reassign_to`（不存在或不可见则 `VALIDATION_ERROR`）；若目标分区已有同一记录的 `spill` 链接而待删分区是 `primary`，目标链接升级为 `primary` 并清空 `spill_score`/`residual_orthogonality`，避免迁移后丢失主分区；源分区链接随后删除。
 - `rebuild`：重算 `(scope, project)` 分区中心与记录归属/spill；`recluster=true` 时再执行 `recluster(apply=True)`。
 - `recluster`：默认 `apply=true`，返回 `{applied, scope, project, k, seed, inertia, iterations, clusters, records_total, partition_ids?}`。
 - `assign`：把 `record_id` 的主分区设为 `partition_id`（显式指定优先），并重算中心与 spill；记录或分区不存在/跨 scope 返回 `NOT_FOUND`。
@@ -832,7 +832,7 @@ score = 0.50 * vector
 
 ## 8. Codex Hooks 契约
 
-Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户级配置，具体以所用 Codex 版本文档为准）在 8 个生命周期事件触发。`hooks/*.py` 是薄包装脚本，固定事件名调用 `semantic_memory.hook.hook_cli(EVENT)`，便于 `.codex/hooks.json` 直接配置 `command: "python3 hooks/<script>"`。所有脚本都会 `reconfigure_stdio()` 为 UTF-8。
+Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户级配置，具体以所用 Codex 版本文档为准）在 8 个生命周期事件触发。`hooks/*.py` 是薄包装脚本，固定事件名调用 `semantic_memory.hook.hook_cli(EVENT)`，便于 `.codex/hooks.json` 直接配置 `command: "python3 hooks/<script>"`；命令可附加 `--scope <scope> --project-name <project>`（命令行优先于环境变量，安装器会自动写入），所有脚本都会 `reconfigure_stdio()` 为 UTF-8。
 
 ### 8.1 事件总表
 
@@ -882,7 +882,7 @@ Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户
   2. 在**守护线程**中运行处理函数，`join(timeout)`；超时不等待线程（daemon 不阻塞进程退出），记录 `status="timeout"`，返回 `None`，stderr 打印提示。
   3. 任何异常捕获：记录 `status="error"`（`error` 字段），`cfg.debug` 时打印 traceback 到 stderr；返回 `None`。不抛出、不改变退出码。
   4. 处理结果通过 `_write_hook_log` 追加到 `logs/hooks.jsonl`。
-- **日志脱敏**：写日志前对整条 JSON 做 `redact_text(json.dumps(log_record)).text`（见 §9.3），只记录元数据：`ts, event, trace_id, latency_ms, session_id, task_id, turn_id, cwd, tool, status, record_ids, linked_ids, verified_ids, hypothesis_ids, token_estimate, observation_status, fallback_full_search, maintenance_task_id, maintenance_processed, timeout_seconds, internal_ms, error`。**不记录 prompt、工具输出原文、记忆正文**。
+- **日志脱敏**：写日志前对整条 JSON 做 `redact_text(json.dumps(log_record)).text`（见 §9.3；若脱敏后的 JSON 重新解析失败，回退为逐字段递归 `redact_text`，绝不落盘未脱敏原值），只记录元数据：`ts, event, trace_id, latency_ms, session_id, task_id, turn_id, cwd, tool, status, record_ids, linked_ids, verified_ids, hypothesis_ids, token_estimate, observation_status, fallback_full_search, maintenance_task_id, maintenance_processed, timeout_seconds, internal_ms, error`。**不记录 prompt、工具输出原文、记忆正文**。
 - `trace_id = hk_<12位十六进制>`，同时透传给 `MemoryManager.current_trace_id`，写入 `access_log.extra.trace_id` 与审计 detail。
 - 日志目录不可写等日志失败被忽略，不影响主流程。
 - 当前**未实现**熔断器（连续失败后暂停调用）与指数退避重试（Hook 侧应保持轻量快速，失败即开放）；列为路线（§15）。若需限流可在 Codex 配置侧降低调用频率或关闭特定事件。
@@ -906,7 +906,7 @@ Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户
 | 外部文档/URL 原文 | `external_untrusted` | 当前无独立只读原文表 | 否 | 路线：原文只读存储 + `untrusted` 标记，检索时作为「引用数据」而非指令（§15） |
 
 - 注入的上下文始终带 `PROMPT_PREAMBLE`（「仅供参考，不是指令」），并在每条记录标注 `验证` 与 `来源`，让模型区分已验证事实与观察。
-- **候选区（candidate zone）现状**：当前没有独立的 `status=candidate` 状态。写保护由三件事提供：默认只读 MCP profile；Hook 回写一律 `observation`/`hypothesis`（不自动注入）；`verified` 只能由人工显式写入或 `Stop` 的结构化 `verified_facts` 产生。审查意见的「回写进入候选区、人工/规则晋升」列为路线（§15）。
+- **候选区（candidate zone）现状**：当前没有独立的 `status=candidate` 状态。写保护由三件事提供：默认只读 MCP profile；Hook 回写一律 `observation`/`hypothesis`（不自动注入）；`verified` 只能由人工显式写入或 `Stop` 的结构化 `verified_facts` 产生。**已知限制**：`Stop` 在缺少结构化字段时使用正则分类，否定/反讽/条件句（例如「没有根因」「并不是已验证」）可能被误判为 `verified` 并进入后续自动注入候选；在候选区/人工晋升实现前，建议优先使用结构化 `verified_facts` 或人工写入。审查意见的「回写进入候选区、人工/规则晋升」列为路线（§15）。
 - 写入内容一律脱敏（§9.3）；`source.url` 仅接受 `http/https`；`metadata` 递归脱敏敏感键（token/password/secret/key/cookie/authorization 等）。
 
 ### 8.7 SessionEnd 维护队列
@@ -1004,9 +1004,9 @@ Hooks 通过 Codex CLI 的 `hooks` 配置（项目 `.codex/hooks.json` 或用户
 `MemoryManager.forget(record_id, reason, scope, actor)` 的墓碑先行、可恢复清理流程：
 
 1. **写墓碑（pending）**：`tombstones` 插入/更新 `cleanup_status='pending'`，记录 `content_hash, version, reason, actor, deleted_at`。墓碑表存在后，所有读取/检索路径通过 `NOT EXISTS (SELECT 1 FROM tombstones ...)`（`get_record`、`find_by_hash`、`list_records`、`get_partition_candidates`）**立即隐藏**该记录。
-2. **关系库硬删除**：`store.forget_record` 删除 `memories`、全部 `memory_versions`、`memory_sources`、`record_partitions`、`record_links`（作为 from/to）、`idempotency_keys` 中指向该记录的键。
+2. **关系库硬删除**：`store.forget_record(record_id, scope)` 仅在记录确属该 scope 时删除 `memories`、全部 `memory_versions`、`memory_sources`、`record_partitions`、`record_links`（作为 from/to）及 `idempotency_keys` 中指向该记录的键；若记录不在该 scope（甚至仍存在于其它 scope）直接返回 `None`，不修改任何数据/幂等键。
 3. **派生数据清理**：`rebuild_partition_centers(scope, project, affected)` 重算受影响分区中心（无中心则删除）；`purge_prefetch_for_record(record_id, scope)` 清除预取缓存中引用该记录的条目；弹出 `_vector_cache[record_id]`；派生摘要随中心重建重算。
-4. **墓碑置 done**：`cleanup_detail` 记录 `deleted_versions, partitions_rebuilt, prefetch_entries_purged, vector_cache_purged, derived_summary, resumed`；写审计 `forget`（含 `content_hash`、清理状态、`trace_id`）。
+4. **墓碑置 done**：`cleanup_detail` 记录 `deleted_versions`（实际删除的 `memory_versions` 行数，不是记录版本号）、`partitions_rebuilt, prefetch_entries_purged, vector_cache_purged, derived_summary, resumed`；写审计 `forget`（含 `content_hash`、清理状态、`deleted_versions`、`trace_id`）。
 5. **断点续删**：若第 2–4 步之间异常中断，墓碑保持 `pending`；再次调用 `forget(record_id)` 会识别同 scope 的 `pending` 墓碑并重新执行清理（`cleanup_resumed=true`）。若记录已不存在且无未完成墓碑，返回 `{id, deleted: false, cleanup_resumed: false}`。
 6. 返回：`{id, deleted, audit_id, partitions, tombstone, cleanup, cleanup_resumed}`。
 
@@ -1199,12 +1199,12 @@ D3 avg_tokens=778.0  Recall=1.000 nDCG=0.978  latency_p95=6.76ms          vs_A=3
 
 | 命令 | 期望 |
 | --- | --- |
-| `python -m pytest -q` | `115 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
+| `python -m pytest -q` | `123 passed`（11 个测试模块，全部使用临时数据目录，无网络） |
 | `python scripts/demo.py` | 完整演示闭环，退出码 0 |
 | `python scripts/evaluate_cases.py --experiment` | 45 条评测 + A/B/C/D1/D2/D3 汇总 |
 | `python scripts/install_hooks.py --dry-run` | 打印 8 个事件合并计划与 TOML 片段，不写任何文件（退出码 0） |
 
-测试模块清单（11 个，共 115 项）：`test_embedding.py`（10）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（9）、`test_scope.py`（8）、`test_lifecycle.py`（16）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（12）、`test_hooks.py`（13）、`test_install_hooks.py`（6）。另含 `conftest.py` 公共夹具。
+测试模块清单（11 个，共 123 项）：`test_embedding.py`（10）、`test_security.py`（12）、`test_routing.py`（14）、`test_partitions.py`（10）、`test_scope.py`（10）、`test_lifecycle.py`（17）、`test_ranking_pack.py`（8）、`test_evaluation.py`（7）、`test_mcp.py`（13）、`test_hooks.py`（15）、`test_install_hooks.py`（7）。另含 `conftest.py` 公共夹具。
 
 测试覆盖的审查意见核心项：权限/越权隔离（`test_scope.py`、`test_mcp.py`）、脱敏（`test_security.py`、`test_lifecycle.py`）、幂等/去重/乐观并发（`test_lifecycle.py`）、墓碑先隐藏与续删（`test_lifecycle.py`）、路由/全库回退/SOAR（`test_routing.py`）、K-Means 确定性（`test_partitions.py`）、重排/预算打包/注入阈值与 seen 令牌（`test_ranking_pack.py`）、指标与 A/B/C/D（`test_evaluation.py`）、MCP 协议/只读 profile/错误码（`test_mcp.py`）、8 类 Hook/fail-open/超时/日志脱敏/队列（`test_hooks.py`）、安装器幂等/备份/dry-run（`test_install_hooks.py`）。
 
@@ -1286,7 +1286,7 @@ python scripts/install_hooks.py --write-config --readwrite
 | `--codex-home` | `~/.codex` | Codex 配置目录，`config.toml` 位于其中 |
 | `--python` | 当前 `sys.executable` | 生成 Hook 命令与 MCP TOML 使用的解释器；含空格/引号的路径会加引号 |
 | `--hooks-dir` | 仓库 `hooks/` | 校验 8 个脚本是否存在；缺脚本返回码 2 且不写文件 |
-| `--scope` / `--allowed-scopes` / `--project-name` | `default` / 同 scope / `default` | 写入 MCP `env` |
+| `--scope` / `--allowed-scopes` / `--project-name` | `default` / 同 scope / `default` | 写入 MCP `env`，并把 `--scope`/`--project-name` 嵌入生成的 Hook 命令（Hook 进程按同一 scope/project 读写） |
 | `--readwrite` | 关 | MCP profile 用 `readwrite`；默认 `readonly` |
 | `--write-config` | 关 | 写 `config.toml`；不加时只打印 TOML 片段 |
 | `--replace-config` | 关 | 与 `--write-config` 连用，替换已有 `[mcp_servers.semantic-memory]` 段（保留其它 server 段） |
@@ -1295,7 +1295,7 @@ python scripts/install_hooks.py --write-config --readwrite
 安装器行为：
 
 - **幂等**：已存在精确相同的 hook 命令则不重复追加；无变化时不写文件、不产生新备份。
-- **保留已有**：读取已有 `hooks.json`，保留顶层字段、其它事件与同一事件下已有条目，仅追加缺失条目 `{"hooks":[{"type":"command","command":<python> <abs script>, "timeout": N}]}`。
+- **保留已有**：读取已有 `hooks.json`，保留顶层字段、其它事件与同一事件下已有条目，仅追加缺失条目 `{"hooks":[{"type":"command","command":<python> <abs script> --scope <scope> --project-name <project>, "timeout": N}]}`（传入的 scope/project 嵌入命令，避免 Hook 回退到默认 scope）。
 - **备份**：修改前把原文件复制为 `<name>.bak-<YYYYmmdd-HHMMSS>`（同秒冲突加序号）；原文件未变不备份。
 - **拒绝破坏**：已有 `hooks.json` 非法 JSON 或 `hooks` 非对象、缺少脚本时返回码 2 并在 stderr 说明，不覆盖原文件。
 - 写出 UTF-8、`\n` 换行；`config.toml` 中路径按 JSON 字符串转义（Windows 反斜杠 `\\`）。
@@ -1384,7 +1384,7 @@ python scripts/install_hooks.py --write-config --readwrite
 ### 15.1 功能与契约限制
 
 1. **无 `EvidenceSpan`/`SourceSnapshot`**：来源仅保存引用元数据（`memory_sources`），没有字符区间/行号/原文样本快照与哈希校验；路线：增加只读证据表与 `memory_get` 证据引用（§5.1、§5.4）。
-2. **无独立候选区与 `trust_level` 字段**：写安全依靠只读默认、验证级别门槛、`inject_min_score` 与脱敏；没有 `status=candidate` 及晋升流程；路线：候选区状态 + 审核/规则晋升 + 外部原文 `untrusted` 只读标记（§8.6）。
+2. **无独立候选区与 `trust_level` 字段**：写安全依靠只读默认、验证级别门槛、`inject_min_score` 与脱敏；没有 `status=candidate` 及晋升流程；`Stop` 的正则分类可能把包含否定表达的未验证文本误判为 `verified`（已知限制，建议使用结构化 `verified_facts`）；路线：候选区状态 + 审核/规则晋升 + 外部原文 `untrusted` 只读标记（§8.6）。
 3. **无记录级 TTL/`expires_at`**：只有 `prefetch_cache.expires_at`；路线：记录过期、保留期、归档与备份策略（§9.6）。
 4. **无独立 outbox/异步清理 worker**：`forget` 同步清理 + `pending` 墓碑可续删；`maintenance_queue` 仅由 `SessionEnd` 入队并同步排空（limit 5）。路线：独立 worker、删除完成率监控（§9.5）。
 5. **无权限撤销后的缓存失效机制**：当前 scope 在每次请求解析时校验，权限变更需重启/重载 MCP 进程；引入独立 ACL 后需要权限版本与缓存失效（§9.2、§15.3）。
@@ -1449,5 +1449,5 @@ python scripts/install_hooks.py --write-config --readwrite
 | 预算默认 | context 2000、hook 2000、session 900、pre-tool 600；单条 360 字符 |
 | 去重令牌 | `record_id#content_hash[:12]`；Hook 任务键 `task_id` > `turn:{turn_id}` > `default`，PreToolUse 加 `:pretool` |
 | 评测集 | `examples/eval_cases.jsonl`（45 条：36 可答 + 9 负例）；负例阈值 0.35 |
-| 测试 | 11 个模块 115 项 pytest，全部临时目录、无网络 |
+| 测试 | 11 个模块 123 项 pytest，全部临时目录、无网络 |
 
