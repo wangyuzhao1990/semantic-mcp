@@ -109,7 +109,7 @@ flowchart LR
 │   ├── codex-config.toml          # MCP 配置示例
 │   ├── hooks.json                 # 8 事件配置示例（命令 + 超时）
 │   └── eval_cases.jsonl           # 45 条评测集（36 可答 + 9 负例）
-├── tests/                         # 11 个测试模块 + conftest.py（123 项）
+├── tests/                         # 11 个测试模块 + conftest.py（125 项）
 ├── pyproject.toml
 ├── README.md
 └── .gitignore
@@ -159,7 +159,7 @@ python scripts/install_hooks.py --project . --scope default --allowed-scopes def
 python scripts/install_hooks.py --write-config   # 可选：同时把 [mcp_servers.semantic-memory] 写入 ~/.codex/config.toml
 ```
 
-- 幂等合并到 `<project>/.codex/hooks.json`：保留已有事件/其它配置，修改前自动备份为 `hooks.json.bak-YYYYmmdd-HHMMSS`；生成的 Hook 命令内嵌 `--scope`/`--project-name`（与 MCP 配置一致，避免 Hook 写入默认 scope）；已有 JSON 非法或缺少 `hooks/*.py` 时拒绝写入（返回码 2）。
+- 幂等合并到 `<project>/.codex/hooks.json`：保留已有事件/其它配置，修改前自动备份为 `hooks.json.bak-YYYYmmdd-HHMMSS`；生成的 Hook 命令内嵌 `--scope`/`--project-name`（与 MCP 配置一致，避免 Hook 写入默认 scope）；按脚本路径识别同一 Hook 并原地更新旧命令/移除重复条目（升级旧版或不带/修改 scope 重跑都不会重复执行）；已有 JSON 非法或缺少 `hooks/*.py` 时拒绝写入（返回码 2）。
 - 可加 `--readwrite`、`--replace-config`、`--codex-home`、`--python`、`--hooks-dir` 等参数。
 - 安装后请在 Codex 中打开 `/hooks` 审阅并信任命令，重启 Codex。
 - 注意：`.codex/hooks.json` 通常会纳入版本控制，**拉取仓库即可执行其中的命令**——请只合并经过审查的变更，或用受控配置下发（详见 `docs/design.md` §8.9）。
@@ -282,7 +282,7 @@ D3 avg_tokens=778.0   Recall=1.000  nDCG=0.978  vs_A=35.6% vs_C=0.0%  （D1+D2�
 python -m pytest -q
 ```
 
-最近一次运行：**123 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
+最近一次运行：**125 passed**（11 个测试模块，全部使用临时数据目录、无网络、Windows/Linux 可运行）：
 
 | 模块 | 覆盖 |
 | --- | --- |
@@ -296,7 +296,7 @@ python -m pytest -q
 | `test_evaluation.py`（7） | 指标、分位数、A/B/C/D1/D2/D3 |
 | `test_mcp.py`（13） | 子进程 stdio 协议、只读/读写 profile、错误码、批量/通知、空批量、服务端 Schema 校验、NOT_FOUND、默认 action、更新字段校验、content_truncated 边界 |
 | `test_hooks.py`（15） | 8 类 Hook、fail-open、超时、输入容错、日志脱敏（含重解析失败回退）、维护队列、PostCompact 时间戳排序、内部超时默认对齐、Hook scope/project 命令行覆盖 |
-| `test_install_hooks.py`（7） | 幂等合并、保留已有、备份、dry-run、TOML 合并、示例一致性、Hook 命令 scope/project 标志 |
+| `test_install_hooks.py`（9） | 幂等合并、保留已有、备份、dry-run、TOML 合并、示例一致性、Hook 命令 scope/project 标志、旧版升级与改 scope 去重 |
 
 ## 安全与隐私
 
