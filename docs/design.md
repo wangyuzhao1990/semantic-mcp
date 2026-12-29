@@ -736,7 +736,7 @@ score = 0.50 * vector
 
 输入：`title`（必填，≤200）、`content`（必填，≤20000）、`summary`、`kind`（枚举，默认 `semantic`）、`validation`（枚举，默认 `observation`）、`confidence`（0–1，默认按验证级别）、`tags`、`entities`、`files`、`version_range`、`error_codes`、`source`（对象或字符串简写）、`partition`（显式主分区 ID）、`metadata`（对象）、`session_id`、`task_id`、`scope`、`project`、`idempotency_key`（≤128）、`dedupe`（boolean，默认 false）、`trace_id`。
 
-输出：`{record, record_id, version, primary_partition, primary_partition_name, partitions, redactions, deduplicated, idempotent_replay, trace_id}`（仅在发生去重/重放/脱敏时包含相应布尔值与非零 `redactions`；MCP 层会移除内部默认值字段）。
+输出：`{record, record_id, version, primary_partition, primary_partition_name, partitions, trace_id}`；仅在发生脱敏/去重/重放时额外包含 `redactions`、`deduplicated`、`idempotent_replay`（MCP 层会移除内部默认值字段）。
 
 行为：见 §3.3「回写」与 §7.4。
 
