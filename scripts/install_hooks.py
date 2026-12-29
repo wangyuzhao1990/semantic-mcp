@@ -164,20 +164,6 @@ def _command_matches_script(command: str, script_path: Path) -> bool:
     return False
 
 
-def _command_items(entry: Any) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    if not isinstance(entry, dict):
-        return items
-    inner = entry.get("hooks")
-    if isinstance(inner, list):
-        for item in inner:
-            if isinstance(item, dict) and isinstance(item.get("command"), str):
-                items.append(item)
-    if isinstance(entry.get("command"), str):
-        items.append(entry)
-    return items
-
-
 def plan_hooks_merge(
     existing: dict[str, Any],
     hooks_dir: Path,
