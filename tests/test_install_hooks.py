@@ -329,3 +329,100 @@ def test_hook_commands_embed_scope_and_project_flags(tmp_path: Path):
     for event, _, _ in HOOK_EVENTS:
         commands = _commands_for_event(doc, event)
         assert commands and "--scope team-a --project-name proj-x" in commands[-1]
+
+
+def test_plan_hooks_merge_upgrades_legacy_commands_and_updates_on_scope_change():
+    legacy_hooks: dict = {}
+    for event, script_name, timeout in HOOK_EVENTS:
+        legacy_cmd = build_hook_command(FAKE_PYTHON, HOOKS_DIR / script_name)  # 旧版：不带 scope/project
+        legacy_hooks[event] = [{"hooks": [{"type": "command", "command": legacy_cmd, "timeout": timeout}]}]
+    legacy_hooks["UserPromptSubmit"].insert(
+        0, {"hooks": [{"type": "command", "command": "echo custom-user", "timeout": 3}]}
+    )
+    # 模拟旧版重复条目：Stop 同时存在旧命令与已带标志的新命令
+    dup_new = build_hook_command(FAKE_PYTHON, HOOKS_DIR / "stop.py", scope="team-a", project="proj-x")
+    legacy_hooks["Stop"].append({"hooks": [{"type": "command", "command": dup_new, "timeout": 8}]})
+    legacy_doc = {"version": 1, "hooks": legacy_hooks}
+
+    merged, changes = plan_hooks_merge(
+        legacy_doc, HOOKS_DIR, FAKE_PYTHON, scope="team-a", project="proj-x"
+    )
+    assert len(changes) == 8 and all(c.startswith("~ ") for c in changes)
+    for event, script_name, timeout in HOOK_EVENTS:
+        commands = _commands_for_event(merged, event)
+        script_cmds = [c for c in commands if script_name in c]
+        assert len(script_cmds) == 1, (event, commands)
+        assert script_cmds[0] == build_hook_command(
+            FAKE_PYTHON, HOOKS_DIR / script_name, scope="team-a", project="proj-x"
+        )
+        items = [
+            h
+            for entry in merged["hooks"][event]
+            for h in entry.get("hooks", [])
+            if script_name in h.get("command", "")
+        ]
+        assert len(items) == 1 and items[0]["timeout"] == timeout
+    assert "echo custom-user" in _commands_for_event(merged, "UserPromptSubmit")
+    assert len(_commands_for_event(merged, "Stop")) == 1
+
+    # 相同 scope/project 重跑：幂等，无变化
+    merged2, changes2 = plan_hooks_merge(
+        merged, HOOKS_DIR, FAKE_PYTHON, scope="team-a", project="proj-x"
+    )
+    assert changes2 == [] and merged2 == merged
+
+    # 不同 scope/project 重跑：原地更新为最新标志，不产生重复条目
+    merged3, changes3 = plan_hooks_merge(
+        merged, HOOKS_DIR, FAKE_PYTHON, scope="team-b", project="proj-y"
+    )
+    assert len(changes3) == 8
+    for event, script_name, _ in HOOK_EVENTS:
+        commands = _commands_for_event(merged3, event)
+        script_cmds = [c for c in commands if script_name in c]
+        assert len(script_cmds) == 1, (event, commands)
+        assert "--scope team-b --project-name proj-y" in script_cmds[0]
+        assert "--scope team-a" not in script_cmds[0]
+
+
+def test_cli_upgrades_legacy_hooks_json_without_duplicates_and_reruns_scope(tmp_path: Path):
+    project = tmp_path / "project"
+    codex_dir = project / ".codex"
+    codex_dir.mkdir(parents=True)
+    hooks_path = codex_dir / "hooks.json"
+    legacy = {"version": 1, "hooks": {}}
+    for event, script_name, timeout in HOOK_EVENTS:
+        legacy["hooks"][event] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": build_hook_command(FAKE_PYTHON, HOOKS_DIR / script_name),
+                        "timeout": timeout,
+                    }
+                ]
+            }
+        ]
+    hooks_path.write_text(json.dumps(legacy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    codex_home = tmp_path / "codex-home"
+    base = [
+        "--project", str(project),
+        "--codex-home", str(codex_home),
+        "--hooks-dir", str(HOOKS_DIR),
+        "--python", sys.executable,
+    ]
+    first = _run_cli(base + ["--scope", "team-a", "--project-name", "proj-a"])
+    assert first.returncode == 0, first.stderr
+    doc1 = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for event, script_name, _ in HOOK_EVENTS:
+        commands = _commands_for_event(doc1, event)
+        assert len(commands) == 1, (event, commands)
+        assert " --scope team-a --project-name proj-a" in commands[0]
+
+    second = _run_cli(base + ["--scope", "team-b", "--project-name", "proj-b"])
+    assert second.returncode == 0, second.stderr
+    doc2 = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for event, script_name, _ in HOOK_EVENTS:
+        commands = _commands_for_event(doc2, event)
+        assert len(commands) == 1, (event, commands)
+        assert " --scope team-b --project-name proj-b" in commands[0]
+        assert "--scope team-a" not in commands[0]

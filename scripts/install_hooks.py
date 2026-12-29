@@ -100,6 +100,84 @@ def _same_hook_command(existing: str, generated: str) -> bool:
     return existing.strip() == generated.strip()
 
 
+def _split_command_tokens(command: str) -> list[str]:
+    """按空白拆分命令，尊重双引号与 _quote_command_part 产生的 \" 转义。"""
+    tokens: list[str] = []
+    current: list[str] = []
+    in_quote = False
+    i = 0
+    text = str(command or "")
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            in_quote = not in_quote
+            i += 1
+            continue
+        if ch == "\\" and in_quote and i + 1 < len(text) and text[i + 1] == '"':
+            current.append('"')
+            i += 2
+            continue
+        if ch.isspace() and not in_quote:
+            if current:
+                tokens.append("".join(current))
+                current = []
+            i += 1
+            continue
+        current.append(ch)
+        i += 1
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _command_matches_script(command: str, script_path: Path) -> bool:
+    """判断已有 hook 命令是否指向同一脚本（忽略新增的 --scope/--project-name 等参数）。"""
+    tokens = _split_command_tokens(command)
+    if len(tokens) < 2:
+        return False
+    try:
+        target_resolved = str(script_path.expanduser().resolve()).replace("\\", "/").rstrip("/").lower()
+    except Exception:
+        target_resolved = str(script_path).replace("\\", "/").rstrip("/").lower()
+    target_norm = str(script_path).replace("\\", "/").rstrip("/").lower()
+    target_name = script_path.name.lower()
+    target_parent_name = script_path.parent.name.lower()
+    for token in tokens[1:]:
+        if not token or token.startswith("--"):
+            continue
+        tok = token.replace("\\", "/").rstrip("/")
+        tok_lower = tok.lower()
+        if tok_lower in (target_norm, target_resolved):
+            return True
+        try:
+            if str(Path(token).expanduser().resolve()).replace("\\", "/").rstrip("/").lower() == target_resolved:
+                return True
+        except Exception:
+            pass
+        rel = tok_lower[2:] if tok_lower.startswith("./") else tok_lower
+        if rel.split("/")[-1] == target_name and (
+            target_norm.endswith("/" + rel)
+            or target_resolved.endswith("/" + rel)
+            or rel.endswith(f"/{target_parent_name}/{target_name}")
+        ):
+            return True
+    return False
+
+
+def _command_items(entry: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not isinstance(entry, dict):
+        return items
+    inner = entry.get("hooks")
+    if isinstance(inner, list):
+        for item in inner:
+            if isinstance(item, dict) and isinstance(item.get("command"), str):
+                items.append(item)
+    if isinstance(entry.get("command"), str):
+        items.append(entry)
+    return items
+
+
 def plan_hooks_merge(
     existing: dict[str, Any],
     hooks_dir: Path,
@@ -130,20 +208,71 @@ def plan_hooks_merge(
             hooks[event] = entries
         if not isinstance(entries, list):
             raise ValueError(f"现有 hooks.json 的 hooks.{event} 不是数组，拒绝覆盖")
-        already = False
-        for entry in entries:
-            for cmd in _entry_commands(entry):
-                if _same_hook_command(cmd, command):
-                    already = True
-                    break
-            if already:
-                break
-        if already:
-            continue
-        entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
         scope_note = f", scope={scope}" if scope else ""
         project_note = f", project={project}" if project else ""
-        changes.append(f"+ {event} → {script_name} (timeout={timeout}s{scope_note}{project_note})")
+        kept_match = False
+        changed = False
+        new_entries: list[Any] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                new_entries.append(entry)
+                continue
+            inner = entry.get("hooks")
+            if isinstance(inner, list):
+                matched_inner = [
+                    item
+                    for item in inner
+                    if isinstance(item, dict)
+                    and isinstance(item.get("command"), str)
+                    and _command_matches_script(item["command"], script_path)
+                ]
+                if matched_inner:
+                    new_inner: list[Any] = []
+                    for item in inner:
+                        if isinstance(item, dict) and isinstance(item.get("command"), str) and _command_matches_script(item["command"], script_path):
+                            if not kept_match:
+                                kept_match = True
+                                if not _same_hook_command(item["command"], command):
+                                    item["command"] = command
+                                    changed = True
+                                new_inner.append(item)
+                            else:
+                                # 同一脚本的旧/重复条目：移除，避免 Codex 重复执行
+                                changed = True
+                        else:
+                            new_inner.append(item)
+                    if new_inner:
+                        entry["hooks"] = new_inner
+                        new_entries.append(entry)
+                    elif not inner:
+                        new_entries.append(entry)
+                    else:
+                        changed = True
+                    # 兼容同时存在平铺 command 字段的条目
+                    if isinstance(entry.get("command"), str) and _command_matches_script(entry["command"], script_path):
+                        if kept_match and entry.get("command") != command:
+                            changed = True
+                    continue
+            if isinstance(entry.get("command"), str) and _command_matches_script(entry["command"], script_path):
+                if not kept_match:
+                    kept_match = True
+                    if not _same_hook_command(entry["command"], command):
+                        entry["command"] = command
+                        changed = True
+                    new_entries.append(entry)
+                else:
+                    changed = True
+                continue
+            new_entries.append(entry)
+        if not kept_match:
+            new_entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+            hooks[event] = new_entries
+            changes.append(f"+ {event} → {script_name} (timeout={timeout}s{scope_note}{project_note})")
+        elif changed:
+            hooks[event] = new_entries
+            changes.append(f"~ {event} → update existing {script_name} (timeout={timeout}s{scope_note}{project_note})")
+        else:
+            hooks[event] = new_entries
     return merged, changes
 
 
