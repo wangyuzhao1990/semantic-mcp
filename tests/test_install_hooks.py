@@ -286,3 +286,46 @@ def test_examples_are_consistent_with_installer_and_events():
     assert 'command = "python3"' in config_text
     assert '"-m", "semantic_memory.mcp_server"' in config_text
     assert "SEMANTIC_MEMORY_MCP_PROFILE" in config_text
+
+
+def test_hook_commands_embed_scope_and_project_flags(tmp_path: Path):
+    merged, changes = plan_hooks_merge(
+        {}, HOOKS_DIR, FAKE_PYTHON, scope="team-a", project="proj-x"
+    )
+    assert len(changes) == 8
+    assert all("scope=team-a" in c and "project=proj-x" in c for c in changes)
+    for event, script_name, _ in HOOK_EVENTS:
+        commands = _commands_for_event(merged, event)
+        assert len(commands) == 1
+        command = commands[0]
+        assert script_name in command
+        assert " --scope team-a --project-name proj-x" in command
+    # 显式构造命令同样包含 quoted 参数
+    cmd = build_hook_command(FAKE_PYTHON, HOOKS_DIR / "retrieve.py", scope="team-a", project="proj x")
+    assert cmd.endswith('--scope team-a --project-name "proj x"')
+
+    project = tmp_path / "project"
+    project.mkdir()
+    codex_home = tmp_path / "codex-home"
+    proc = _run_cli(
+        [
+            "--project",
+            str(project),
+            "--codex-home",
+            str(codex_home),
+            "--hooks-dir",
+            str(HOOKS_DIR),
+            "--python",
+            sys.executable,
+            "--scope",
+            "team-a",
+            "--project-name",
+            "proj-x",
+        ]
+    )
+    assert proc.returncode == 0, proc.stderr
+    hooks_path = project / ".codex" / "hooks.json"
+    doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for event, _, _ in HOOK_EVENTS:
+        commands = _commands_for_event(doc, event)
+        assert commands and "--scope team-a --project-name proj-x" in commands[-1]

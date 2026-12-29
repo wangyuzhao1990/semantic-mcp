@@ -447,6 +447,18 @@ class MemoryStore:
                 ).fetchall()
         return [self._partition_row(row) for row in rows]
 
+    def list_partition_ids(self) -> list[str]:
+        """列出全部分区 ID（仅全局唯一 ID 生成/冲突检测等内部用途，不做 scope 过滤）。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT id FROM partitions ORDER BY id").fetchall()
+        return [row["id"] for row in rows]
+
+    def list_all_partitions(self) -> list[dict[str, Any]]:
+        """列出所有 scope 的分区（仅跨 scope ID 冲突检测等内部用途，不做 scope 过滤）。"""
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM partitions ORDER BY id").fetchall()
+        return [self._partition_row(row) for row in rows]
+
     def get_partition(self, partition_id: str, scope: str | None = None) -> dict[str, Any] | None:
         """按 ID 取分区；传 scope 时仅在该 scope 可见（自身或全局 '*'）范围内查找。"""
         with self._lock:
@@ -1010,12 +1022,29 @@ class MemoryStore:
                 params.append(scope)
             row = self.conn.execute(sql, params).fetchone()
             if not row:
-                # 断点续删等场景：记录已被删除时仍清理指向它的幂等键映射。
-                self.conn.execute("DELETE FROM idempotency_keys WHERE memory_id=?", (record_id,))
+                # 未在本 scope 找到记录：不得清理其它 scope 仍存在记录的幂等键。
+                # 仅当记录在所有 scope 都已不存在（如续删已完成记录硬删）时清理本 scope 的键。
+                other = None
+                if scope is not None:
+                    other = self.conn.execute(
+                        "SELECT 1 FROM memories WHERE id=? LIMIT 1", (record_id,)
+                    ).fetchone()
+                if scope is None:
+                    self.conn.execute("DELETE FROM idempotency_keys WHERE memory_id=?", (record_id,))
+                elif other is None:
+                    self.conn.execute(
+                        "DELETE FROM idempotency_keys WHERE memory_id=? AND scope=?", (record_id, scope)
+                    )
                 self.conn.commit()
                 return None
             info = dict(row)
             try:
+                version_count_row = self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM memory_versions WHERE memory_id=?", (record_id,)
+                ).fetchone()
+                version_count = int(version_count_row["c"]) if version_count_row else 0
+                info["versions_deleted"] = version_count
+                info["deleted_versions"] = version_count
                 self.conn.execute("DELETE FROM record_partitions WHERE record_id=?", (record_id,))
                 self.conn.execute(
                     "DELETE FROM record_links WHERE from_record_id=? OR to_record_id=?", (record_id, record_id)
@@ -1292,12 +1321,11 @@ class MemoryStore:
                         "DELETE FROM record_partitions WHERE record_id=? AND partition_id=?",
                         (row["record_id"], partition_id),
                     )
-                    # 目标分区已有该记录时不覆盖已有角色。
-                    exists = self.conn.execute(
-                        "SELECT 1 FROM record_partitions WHERE record_id=? AND partition_id=?",
+                    existing = self.conn.execute(
+                        "SELECT role FROM record_partitions WHERE record_id=? AND partition_id=?",
                         (row["record_id"], target_id),
                     ).fetchone()
-                    if not exists:
+                    if existing is None:
                         self.conn.execute(
                             """INSERT INTO record_partitions(record_id, partition_id, role, similarity, spill_score,
                                    residual_orthogonality, created_at)
@@ -1310,6 +1338,21 @@ class MemoryStore:
                                 row["spill_score"],
                                 row["residual_orthogonality"],
                                 utc_now(),
+                            ),
+                        )
+                    elif row["role"] == "primary" and existing["role"] != "primary":
+                        # 目标分区已有该记录的 spill 链接时，升级为 primary 并清理 spill 打分字段，
+                        # 避免迁移后记录失去主分区归属。
+                        self.conn.execute(
+                            """UPDATE record_partitions
+                                  SET role='primary', similarity=?, spill_score=NULL,
+                                      residual_orthogonality=NULL, created_at=?
+                                WHERE record_id=? AND partition_id=?""",
+                            (
+                                row["similarity"],
+                                utc_now(),
+                                row["record_id"],
+                                target_id,
                             ),
                         )
                 self.conn.commit()

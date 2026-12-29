@@ -716,7 +716,7 @@ class MCPServer:
             "scope": out.get("scope"),
             "project": out.get("project"),
             "version": out.get("version", 1),
-            "content_truncated": len(str(out.get("content") or "")) >= manager.config.max_content_chars,
+            "content_truncated": len(str(out.get("content") or "")) > manager.config.max_content_chars,
             "version_count": len(out.get("versions", [])) if include_versions else None,
         }
 

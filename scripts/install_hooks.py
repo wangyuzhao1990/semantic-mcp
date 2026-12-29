@@ -66,8 +66,19 @@ def _quote_command_part(part: str) -> str:
     return text
 
 
-def build_hook_command(python_exe: str, hook_script: Path) -> str:
-    return f"{_quote_command_part(python_exe)} {_quote_command_part(str(hook_script))}"
+def build_hook_command(
+    python_exe: str,
+    hook_script: Path,
+    *,
+    scope: str | None = None,
+    project: str | None = None,
+) -> str:
+    parts = [_quote_command_part(python_exe), _quote_command_part(str(hook_script))]
+    if scope:
+        parts.extend(["--scope", _quote_command_part(str(scope))])
+    if project:
+        parts.extend(["--project-name", _quote_command_part(str(project))])
+    return " ".join(parts)
 
 
 def _entry_commands(entry: Any) -> list[str]:
@@ -89,8 +100,19 @@ def _same_hook_command(existing: str, generated: str) -> bool:
     return existing.strip() == generated.strip()
 
 
-def plan_hooks_merge(existing: dict[str, Any], hooks_dir: Path, python_exe: str) -> tuple[dict[str, Any], list[str]]:
-    """返回 (合并后的文档, 变化说明列表)，不修改入参。"""
+def plan_hooks_merge(
+    existing: dict[str, Any],
+    hooks_dir: Path,
+    python_exe: str,
+    *,
+    scope: str | None = None,
+    project: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """返回 (合并后的文档, 变化说明列表)，不修改入参。
+
+    scope/project 会写入生成的 Hook 命令（--scope/--project-name），
+    使 Hook 进程与安装器的 MCP 配置使用同一 scope/project 而非默认值。
+    """
     merged: dict[str, Any] = json.loads(json.dumps(existing)) if existing else {}
     hooks = merged.get("hooks")
     if hooks is None:
@@ -101,7 +123,7 @@ def plan_hooks_merge(existing: dict[str, Any], hooks_dir: Path, python_exe: str)
     changes: list[str] = []
     for event, script_name, timeout in HOOK_EVENTS:
         script_path = hooks_dir / script_name
-        command = build_hook_command(python_exe, script_path)
+        command = build_hook_command(python_exe, script_path, scope=scope, project=project)
         entries = hooks.get(event)
         if entries is None:
             entries = []
@@ -119,7 +141,9 @@ def plan_hooks_merge(existing: dict[str, Any], hooks_dir: Path, python_exe: str)
         if already:
             continue
         entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
-        changes.append(f"+ {event} → {script_name} (timeout={timeout}s)")
+        scope_note = f", scope={scope}" if scope else ""
+        project_note = f", project={project}" if project else ""
+        changes.append(f"+ {event} → {script_name} (timeout={timeout}s{scope_note}{project_note})")
     return merged, changes
 
 
@@ -261,7 +285,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     try:
-        merged, changes = plan_hooks_merge(existing_doc, hooks_dir, python_exe)
+        merged, changes = plan_hooks_merge(
+            existing_doc, hooks_dir, python_exe, scope=args.scope, project=args.project_name
+        )
     except ValueError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 2

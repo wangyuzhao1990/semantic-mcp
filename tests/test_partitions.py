@@ -293,3 +293,47 @@ def test_recluster_reassigns_records_that_lose_old_auto_partition(manager: Memor
     assert links[0]["partition_id"] == "inbox"
     candidates = manager.store.get_partition_candidates("inbox", manager.config.scope, manager.config.project)
     assert target in {row["id"] for row in candidates}
+
+
+def test_delete_partition_upgrades_existing_spill_target_to_primary(manager: MemoryManager):
+    manager.create_partition("待删源分区", partition_id="src_p", keywords=["src"])
+    rec_user = manager.store_memory(
+        title="迁移主分区记录",
+        content="源分区为主分区、目标分区已有 spill 的记录。",
+        validation="verified",
+        partition="src_p",
+    )
+    rec_target_primary = manager.store_memory(
+        title="目标分区主分区记录",
+        content="目标分区已是主分区、源分区为 spill 的记录。",
+        validation="verified",
+        partition="inbox",
+    )
+    scope = manager.config.scope
+    manager.store.replace_record_partitions(
+        rec_user["id"],
+        [
+            {"partition_id": "src_p", "role": "primary", "similarity": 0.9},
+            {"partition_id": "inbox", "role": "spill", "similarity": 0.5, "spill_score": 0.4, "residual_orthogonality": 0.2},
+        ],
+    )
+    manager.store.replace_record_partitions(
+        rec_target_primary["id"],
+        [
+            {"partition_id": "inbox", "role": "primary", "similarity": 0.8},
+            {"partition_id": "src_p", "role": "spill", "similarity": 0.3, "spill_score": 0.2, "residual_orthogonality": 0.1},
+        ],
+    )
+    result = manager.delete_partition("src_p", reassign_to="inbox")
+    assert result["deleted"] is True and result["reassigned_links"] == 2
+    links_user = manager.store.get_record_partitions(rec_user["id"], scope)
+    assert [l["partition_id"] for l in links_user] == ["inbox"]
+    assert links_user[0]["role"] == "primary"
+    assert links_user[0]["spill_score"] is None
+    assert links_user[0]["residual_orthogonality"] is None
+    assert manager.get_record(rec_user["id"])["primary_partition"] == "inbox"
+    # 目标已为 primary 的记录保持 primary，源分区 spill 链接已清除
+    links_other = manager.store.get_record_partitions(rec_target_primary["id"], scope)
+    assert [l["partition_id"] for l in links_other] == ["inbox"]
+    assert links_other[0]["role"] == "primary"
+    assert manager.store.get_partition("src_p", scope) is None

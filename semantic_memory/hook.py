@@ -169,11 +169,45 @@ def _hook_log_path(config: Config) -> Path:
     return config.hooks_log_path
 
 
+def _sanitize_log_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """整行日志脱敏。优先 redact_text(json.dumps(record)) 后重新解析；
+    若重新解析失败，回退为逐字段递归 redact_text，绝不落盘未脱敏原值。"""
+    try:
+        redacted_text = redact_text(json.dumps(record, ensure_ascii=False)).text
+        parsed = json.loads(redacted_text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value).text
+        if isinstance(value, Mapping):
+            return {redact_text(str(k)).text: _redact_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_redact_value(v) for v in value]
+        if value is None or isinstance(value, (int, float, bool)):
+            return value
+        return redact_text(str(value)).text
+
+    try:
+        return _redact_value(dict(record))
+    except Exception:
+        # 最坏情况仅保留不含正文/输入内容的元数据骨架
+        return {
+            key: record.get(key)
+            for key in ("ts", "event", "trace_id", "status")
+            if key in record
+        }
+
+
 def _write_hook_log(config: Config, record: Mapping[str, Any]) -> None:
     try:
         config.ensure_dirs()
+        safe = _sanitize_log_record(record)
         with open(_hook_log_path(config), "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.write(json.dumps(safe, ensure_ascii=False, sort_keys=True) + "\n")
     except Exception:
         pass
 
@@ -877,12 +911,43 @@ def execute_hook(event_name: str, payload: Mapping[str, Any], config: Config | N
     for key in ("record_ids", "linked_ids", "verified_ids", "hypothesis_ids", "token_estimate", "observation_status", "fallback_full_search", "maintenance_task_id", "maintenance_processed"):
         if key in meta:
             log_record[key] = meta[key]
-    try:
-        redacted_log = redact_text(json.dumps(log_record, ensure_ascii=False)).text
-        _write_hook_log(cfg, json.loads(redacted_log))
-    except Exception:
-        _write_hook_log(cfg, log_record)
+    _write_hook_log(cfg, log_record)
     return stdout_text
+
+
+def _parse_hook_cli_overrides(argv: Sequence[str] | None = None) -> dict[str, str]:
+    """解析 Hook 命令行的 --scope/--project-name 覆盖（命令行优先于环境变量）。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    overrides: dict[str, str] = {}
+    i = 0
+    while i < len(args):
+        arg = str(args[i])
+        if arg == "--scope" and i + 1 < len(args):
+            overrides["scope"] = str(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--scope="):
+            overrides["scope"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg in ("--project-name", "--project") and i + 1 < len(args):
+            overrides["project"] = str(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--project-name=") or arg.startswith("--project="):
+            overrides["project"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+    return {key: value for key, value in overrides.items() if value}
+
+
+def _hook_config_from_env(argv: Sequence[str] | None = None) -> Config:
+    cfg = Config.from_env()
+    overrides = _parse_hook_cli_overrides(argv)
+    if overrides:
+        cfg = cfg.with_overrides(**overrides)
+    return cfg
 
 
 def hook_cli(event_name: str, stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
@@ -908,7 +973,7 @@ def hook_cli(event_name: str, stdin: Any = None, stdout: Any = None, stderr: Any
         payload = json.loads(raw)
     except Exception:
         try:
-            cfg = Config.from_env()
+            cfg = _hook_config_from_env()
             _write_hook_log(cfg, {"ts": utc_now(), "event": str(event_name), "status": "invalid_input", "error": "json_decode_error"})
         except Exception:
             pass
@@ -916,7 +981,7 @@ def hook_cli(event_name: str, stdin: Any = None, stdout: Any = None, stderr: Any
     if not isinstance(payload, dict):
         return 0
     try:
-        cfg = Config.from_env()
+        cfg = _hook_config_from_env()
         output = execute_hook(event_name, payload, cfg)
     except Exception as exc:  # 最外层兜底：永不阻断 Codex 主流程
         try:

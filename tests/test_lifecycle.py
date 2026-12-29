@@ -622,3 +622,28 @@ def test_update_validation_recomputes_confidence_unless_explicit(manager: Memory
     # supersede 路径同样重算
     superseded = manager.update(rid, {"validation": "hypothesis"}, supersede=True)
     assert superseded["confidence"] == 0.4
+
+
+def test_forget_reports_actual_memory_versions_count(manager: MemoryManager):
+    rec = manager.store_memory(
+        title="版本清理计数",
+        content="初始内容用于版本清理计数测试。",
+        validation="verified",
+    )
+    rid = rec["id"]
+    manager.update(rid, {"content": "第二次内容用于版本清理计数测试。"}, reason="v2")
+    manager.update(rid, {"content": "第三次内容用于版本清理计数测试。"}, reason="v3")
+    # 人为删除一个历史版本行，使「版本号」与「实际 memory_versions 行数」不同
+    manager.store.conn.execute(
+        "DELETE FROM memory_versions WHERE memory_id=? AND version=2", (rid,)
+    )
+    manager.store.conn.commit()
+    before = manager.get_record(rid)
+    assert before["version"] == 3
+    res = manager.forget(rid, reason="count versions")
+    assert res["deleted"] is True
+    assert res["cleanup"]["deleted_versions"] == 2
+    audit = manager.audit_log(memory_id=rid, limit=10)
+    forget_audit = next(a for a in audit if a["action"] == "forget")
+    assert forget_audit["detail"]["deleted_versions"] == 2
+    assert forget_audit["detail"]["version"] == 3

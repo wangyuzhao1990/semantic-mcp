@@ -631,3 +631,72 @@ def test_hook_internal_timeout_default_covers_example_timeouts():
     assert timeouts and max(timeouts) == 10
     assert cfg.hook_timeout_seconds >= max(timeouts)
     assert Config.from_env({}).hook_timeout_seconds == cfg.hook_timeout_seconds
+
+
+def test_hook_log_fallback_redacts_when_json_reparse_fails(home: Path, make_config, monkeypatch):
+    import semantic_memory.hook as hook_mod
+
+    cfg = make_config()
+    secret = "sk-fallbacksecret1234567890abcdef"
+    real_json = hook_mod.json
+
+    class _FailingLoadsJson:
+        def __getattr__(self, name):
+            return getattr(real_json, name)
+
+        def loads(self, *args, **kwargs):
+            raise ValueError("forced json reparse failure")
+
+    monkeypatch.setattr(hook_mod, "json", _FailingLoadsJson())
+    execute_hook(
+        "PreCompact",
+        {"session_id": "sess-log-fallback", "turn_id": "t1", "cwd": f"/tmp/{secret}"},
+        cfg,
+    )
+    raw = cfg.hooks_log_path.read_text(encoding="utf-8")
+    assert secret not in raw
+    assert "REDACTED" in raw
+    lines = [line for line in raw.splitlines() if line.strip()]
+    parsed = real_json.loads(lines[-1])
+    assert parsed["event"] == "PreCompact"
+
+
+def test_hook_cli_scope_and_project_flags_override_env(home: Path, proc_env):
+    import subprocess
+
+    env = proc_env(scope="team-a", allowed_scopes="team-a", project="proj-a")
+    payload = {
+        "session_id": "sess-hook-flags",
+        "turn_id": "t1",
+        "summary": "带命令行 scope/project 标志的压缩前摘要。",
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "hooks" / "pre_compact.py"),
+            "--scope",
+            "team-b",
+            "--project-name",
+            "proj-b",
+        ],
+        input=json.dumps(payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(ROOT),
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == ""
+    cfg_b = Config(home=home, scope="team-b", project="proj-b", allowed_scopes=("team-a", "team-b"), mcp_profile="readwrite")
+    mgr_b = MemoryManager(cfg_b)
+    cfg_a = Config(home=home, scope="team-a", project="proj-a", allowed_scopes=("team-a",), mcp_profile="readwrite")
+    mgr_a = MemoryManager(cfg_a)
+    try:
+        recs_b = mgr_b.store.list_records("team-b", "proj-b", kinds=("working",))
+        assert len(recs_b) == 1
+        assert mgr_a.store.list_records("team-a", "proj-a", kinds=("working",)) == []
+    finally:
+        mgr_b.close()
+        mgr_a.close()

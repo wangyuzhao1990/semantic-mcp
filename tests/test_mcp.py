@@ -675,3 +675,29 @@ def test_jsonrpc_nonempty_batch_processes_in_order_and_skips_notifications(make_
     assert responses[1] == {"jsonrpc": "2.0", "id": 2, "result": {"resources": []}}
     assert responses[2]["id"] == 3 and responses[2]["error"]["code"] == -32600
     assert responses[3] == {"jsonrpc": "2.0", "id": 4, "result": {"prompts": []}}
+
+
+def test_memory_get_content_truncated_boundary_uses_strict_greater_than(make_config):
+    server = MCPServer(make_config(mcp_profile="readwrite", max_content_chars=100))
+    try:
+        exact = "a" * 100
+        _, stored = _call(
+            server,
+            "memory_store",
+            {"title": "边界内容长度", "content": exact, "validation": "verified"},
+            1,
+        )
+        rid = stored["record_id"]
+        _, got_exact = _call(server, "memory_get", {"id": rid}, 2)
+        assert len(got_exact["record"]["content"]) == 100
+        assert got_exact["content_truncated"] is False
+        # 直接写入 101 字符（绕过写入长度校验）验证超过上限才标记截断
+        server.manager.store.conn.execute(
+            "UPDATE memories SET content=? WHERE id=?", ("b" * 101, rid)
+        )
+        server.manager.store.conn.commit()
+        _, got_over = _call(server, "memory_get", {"id": rid}, 3)
+        assert len(got_over["record"]["content"]) == 101
+        assert got_over["content_truncated"] is True
+    finally:
+        server.close()

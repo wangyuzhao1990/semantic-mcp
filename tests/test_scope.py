@@ -339,3 +339,52 @@ def test_partition_scope_migration_infers_owner_from_record_links(tmp_path: Path
         assert second.store.get_partition("legacy_a", "team-b") is None
     finally:
         second.close()
+
+
+def test_store_forget_record_wrong_scope_does_not_delete_idempotency_keys(home: Path):
+    mgr = _open(home, "team-b")
+    try:
+        rec = mgr.store_memory(
+            title="跨 scope 保护记录",
+            content="team-b 记录及其幂等键不得被 team-a 直接 store 路径删除。",
+            validation="verified",
+            idempotency_key="team-b-idem",
+        )
+        rid = rec["id"]
+        # 错误 scope 直接调用 store.forget_record 不得删除记录或幂等键
+        assert mgr.store.forget_record(rid, "team-a") is None
+        assert mgr.store.get_record(rid, "team-b") is not None
+        idem = mgr.store.get_idempotency("team-b", "team-b-idem")
+        assert idem is not None and idem["memory_id"] == rid
+        # 正确 scope 删除时返回实际版本行数并清理幂等键
+        info = mgr.store.forget_record(rid, "team-b")
+        assert info is not None and info["versions_deleted"] == 1
+        assert mgr.store.get_record(rid, "team-b") is None
+        assert mgr.store.get_idempotency("team-b", "team-b-idem") is None
+    finally:
+        mgr.close()
+
+
+def test_rerank_uses_scope_filtered_partition_lexicon(home: Path):
+    a = _open(home, "team-a")
+    b = _open(home, "team-b")
+    try:
+        a.create_partition("专属词汇分区", partition_id="a_lex", keywords=["专属词汇"])
+        candidate = {
+            "id": "cand-1",
+            "title": "专属 词汇",
+            "content": "专属 词汇 说明",
+            "validation": "verified",
+            "vector_score": 0.5,
+        }
+        ranked_a = a.rerank("专属词汇", [candidate])[0]
+        ranked_b = b.rerank("专属词汇", [candidate])[0]
+        # team-b 的 rerank 词表不应包含 team-a 自定义分区的关键词，
+        # 因此只有 bigram 命中，lexical 分（及总分）更高
+        assert ranked_a["lexical_score"] < ranked_b["lexical_score"]
+        assert ranked_a["score"] < ranked_b["score"]
+        explicit_b = a.rerank("专属词汇", [candidate], scope="team-b")[0]
+        assert explicit_b["lexical_score"] == ranked_b["lexical_score"]
+    finally:
+        a.close()
+        b.close()

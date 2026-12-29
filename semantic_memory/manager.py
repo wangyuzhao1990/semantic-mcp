@@ -949,8 +949,9 @@ class MemoryManager:
         self.store.rebuild_partition_centers(scope, project, affected or None)
         prefetch_purged = self.store.purge_prefetch_for_record(record_id, scope)
         self._vector_cache.pop(record_id, None)
+        deleted_versions_count = int(info.get("versions_deleted") or 0)
         cleanup = {
-            "deleted_versions": int(info.get("version") or 1),
+            "deleted_versions": deleted_versions_count,
             "partitions_rebuilt": sorted(affected),
             "prefetch_entries_purged": prefetch_purged,
             "vector_cache_purged": True,
@@ -967,6 +968,7 @@ class MemoryManager:
             detail={
                 "deleted": True,
                 "version": info.get("version"),
+                "deleted_versions": deleted_versions_count,
                 "partitions": sorted(affected),
                 "reason": reason[:200],
                 "content_hash": tomb.get("content_hash"),
@@ -1181,7 +1183,7 @@ class MemoryManager:
         clean_name = clean_text(name, 80, "name", required=True)
         clean_desc = clean_text(description, 500, "description")
         # 分区 ID 全局唯一，因此冲突检测覆盖全部 scope；但可见/可挂载父分区仅限本 scope 与全局模板。
-        existing_ids = [p["id"] for p in self.store.list_partitions()]
+        existing_ids = self.store.list_partition_ids()
         if partition_id:
             pid = str(partition_id).strip().lower()
             if not re.match(r"^[a-z][a-z0-9_]{1,47}$", pid):
@@ -1356,7 +1358,7 @@ class MemoryManager:
                 "records_total": len(usable),
             }
 
-        parent = self.store.get_partition("auto_clusters")
+        parent = self.store.get_partition("auto_clusters", scope)
         if not parent:
             # auto_clusters 是跨 scope 共享的系统命名空间父分区（scope='*'），不可路由；
             # 真正承载成员的 auto_cluster_* 叶子分区归属具体 scope。
@@ -1376,7 +1378,7 @@ class MemoryManager:
             for p in self.store.list_partitions(scope)
             if p["parent_id"] == "auto_clusters" and p["scope"] == scope
         ]
-        existing_all = {p["id"]: p for p in self.store.list_partitions()}
+        existing_all = {p["id"]: p for p in self.store.list_all_partitions()}
         old_auto_ids = {p["id"] for p in existing_auto}
         by_id = {r["id"]: r for r in usable}
         usable_ids = set(by_id)
@@ -2053,10 +2055,12 @@ class MemoryManager:
         candidates: Sequence[Mapping[str, Any]],
         *,
         top_k: int | None = None,
+        scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """对已有候选记录精排。候选缺少 vector_score 时按记录文本重新编码计算。"""
+        scope = self.resolve_scope(scope)
         text = str(query or "")[: self.config.max_query_chars]
-        all_partitions = self.store.list_partitions()
+        all_partitions = self.store.list_partitions(scope)
         features = extract_query_features(text, build_lexicon(all_partitions))
         qvec: list[float] | None = None
         ranked: list[dict[str, Any]] = []
